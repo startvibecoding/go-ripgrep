@@ -5,13 +5,20 @@ package matcher
 //go:noescape
 func indexByte2AVX2(b []byte, c1, c2 byte) int
 
-// indexByte2SIMD dispatches to the AVX2 implementation when the CPU supports it
-// and the buffer is at least one 32-byte vector wide; otherwise it falls back to
-// the scalar implementation. The length guard guarantees the assembly routine
-// never reads past the end of b before entering its scalar trailing loop.
+// indexByte2SIMD dispatches to the best available amd64 implementation.
+// The length guards ensure the assembly routines only issue full-vector loads;
+// each routine handles the remaining bytes with a scalar loop. SSE4.2 uses
+// SSE2 byte operations, which are available on every amd64 SSE4.2 CPU.
 func indexByte2SIMD(b []byte, c1, c2 byte) int {
-	if ActiveSIMD == SIMDAVX2 && len(b) >= 32 {
-		return indexByte2AVX2(b, c1, c2)
+	switch ActiveSIMD() {
+	case SIMDAVX2:
+		if len(b) >= 32 {
+			return indexByte2AVX2(b, c1, c2)
+		}
+	case SIMDSSE42:
+		if len(b) >= 16 {
+			return indexByte2SSE42(b, c1, c2)
+		}
 	}
 	return IndexByte2Generic(b, c1, c2)
 }

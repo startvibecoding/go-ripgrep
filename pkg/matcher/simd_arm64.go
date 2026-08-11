@@ -12,7 +12,7 @@ func indexByte2NEON(b []byte, c1, c2 byte) int
 // routine never reads past the end of b before entering its scalar trailing
 // loop.
 func indexByte2SIMD(b []byte, c1, c2 byte) int {
-	if ActiveSIMD == SIMDNEON && len(b) >= 16 {
+	if ActiveSIMD() == SIMDNEON && len(b) >= 16 {
 		return indexByte2NEON(b, c1, c2)
 	}
 	return IndexByte2Generic(b, c1, c2)

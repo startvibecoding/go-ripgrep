@@ -117,6 +117,7 @@ type FileStats struct {
 
 ```go
 func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.FileResult, error)
+func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan printer.FileResult, <-chan goriggrep.SearchError, error)
 ```
 
 Recursively searches the given paths for the pattern specified in `Options`. Returns a channel that streams `FileResult` values as files are searched.
@@ -128,7 +129,9 @@ Recursively searches the given paths for the pattern specified in `Options`. Ret
 
 **Returns:**
 - A read-only channel of `FileResult`. The channel is closed when all files have been searched.
-- An error if the pattern is invalid or glob compilation fails.
+- An error if the pattern is invalid or glob compilation fails. Runtime file errors are discarded by `Search` for backward compatibility.
+
+`SearchWithErrors` additionally returns a channel of `SearchError` values for runtime traversal and file-reading failures. The error channel closes after the results channel; callers should drain it.
 
 **Example:**
 

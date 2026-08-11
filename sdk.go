@@ -16,6 +16,23 @@ import (
 	"time"
 )
 
+// SearchError describes a runtime traversal or file-reading error.
+type SearchError struct {
+	Path string
+	Err  error
+}
+
+type searchTask struct {
+	seq  int
+	path string
+}
+type searchTaskResult struct {
+	seq     int
+	path    string
+	results []*printer.FileResult
+	err     error
+}
+
 // Options specifies configurations for ripgrep search.
 type Options struct {
 	// Pattern settings
@@ -52,13 +69,25 @@ type Options struct {
 	Threads int // number of worker threads (0 or negative defaults to runtime.NumCPU())
 }
 
-// Search recursively searches the paths for the given options and streams the FileResults.
-// The search is context-aware and terminates immediately if the context is cancelled.
+// Search preserves the original API and discards runtime errors.
 func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.FileResult, error) {
+	results, errors, err := SearchWithErrors(ctx, paths, opts)
+	if err != nil {
+		return nil, err
+	}
+	go func() {
+		for range errors {
+		}
+	}()
+	return results, nil
+}
+
+// SearchWithErrors streams results and reports runtime errors on the second channel.
+func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan printer.FileResult, <-chan SearchError, error) {
 	// 1. Build pattern matcher
 	m, err := matcher.BuildMatcher(opts.Pattern, opts.IsFixed, opts.CaseInsensitive, opts.WordRegexp)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 2. Build extra glob set (for -g/--glob filters)
@@ -67,22 +96,25 @@ func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.F
 		var err error
 		globSet, err = globset.NewGlobSet(opts.Globs)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	// Determine threads count
+	sorted := opts.SortBy != "" && opts.SortBy != "none"
 	threads := opts.Threads
-	if opts.SortBy != "" && opts.SortBy != "none" {
-		threads = 1
-	} else if threads <= 0 {
+	if threads <= 0 {
 		threads = runtime.NumCPU()
 	}
 
 	outChan := make(chan printer.FileResult, threads*2)
-	filesChan := make(chan string, threads*4)
+	filesChan := make(chan searchTask, threads*4)
+	resultChan := make(chan searchTaskResult, threads*2)
+	errorChan := make(chan SearchError, threads*2)
+	discoveredChan := make(chan string, threads*4)
+	walkDone := make(chan struct{})
 
-	// Start workers to search files
+	// Start workers to search files.
 	var wg sync.WaitGroup
 	for i := 0; i < threads; i++ {
 		wg.Add(1)
@@ -100,41 +132,75 @@ func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.F
 				select {
 				case <-ctx.Done():
 					return
-				case path, ok := <-filesChan:
+				case task, ok := <-filesChan:
 					if !ok {
 						return
 					}
-					startTime := time.Now()
-					results, err := s.SearchFile(path)
-					if err == nil && len(results) > 0 {
-						elapsed := time.Since(startTime)
-						for _, res := range results {
-							if res != nil {
-								res.Elapsed = elapsed
-								if len(res.Matches) > 0 {
-									select {
-									case <-ctx.Done():
-										return
-									case outChan <- *res:
-									}
-								}
+					started := time.Now()
+					results, err := s.SearchFile(task.path)
+					if err == nil {
+						elapsed := time.Since(started)
+						for _, result := range results {
+							if result != nil {
+								result.Elapsed = elapsed
 							}
 						}
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case resultChan <- searchTaskResult{seq: task.seq, path: task.path, results: results, err: err}:
 					}
 				}
 			}
 		}()
 	}
-
-	// Close outChan when all workers are done
+	go func() { wg.Wait(); close(resultChan) }()
 	go func() {
-		wg.Wait()
-		close(outChan)
+		defer close(outChan)
+		defer close(errorChan)
+		pending := make(map[int]searchTaskResult)
+		next := 0
+		emit := func(item searchTaskResult) {
+			if item.err != nil {
+				select {
+				case <-ctx.Done():
+				case errorChan <- SearchError{Path: item.path, Err: item.err}:
+				}
+				return
+			}
+			for _, result := range item.results {
+				if result == nil || len(result.Matches) == 0 {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+				case outChan <- *result:
+				}
+			}
+		}
+		for item := range resultChan {
+			if !sorted {
+				emit(item)
+				continue
+			}
+			pending[item.seq] = item
+			for {
+				ready, ok := pending[next]
+				if !ok {
+					break
+				}
+				delete(pending, next)
+				emit(ready)
+				next++
+			}
+		}
+		<-walkDone
 	}()
 
 	// Start walking paths in a separate goroutine
 	go func() {
-		defer close(filesChan)
+		defer close(discoveredChan)
 
 		for _, path := range paths {
 			select {
@@ -145,6 +211,11 @@ func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.F
 
 			info, err := os.Lstat(path)
 			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case errorChan <- SearchError{Path: path, Err: err}:
+				}
 				continue
 			}
 
@@ -175,7 +246,7 @@ func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.F
 				select {
 				case <-ctx.Done():
 					return
-				case filesChan <- path:
+				case discoveredChan <- path:
 				}
 				continue
 			}
@@ -183,11 +254,41 @@ func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.F
 			// Walk directory
 			stack := ignore.NewIgnoreStack(opts.NoIgnore, opts.Hidden, opts.MaxDepth)
 			stack.LoadBaseRules(path)
-			walkDir(ctx, path, stack, 1, opts.MaxDepth, opts.FollowSymlinks, globSet, filesChan, opts.Types, opts.TypesNot, opts.SortBy, opts.SortReverse)
+			walkDir(ctx, path, stack, 1, opts.MaxDepth, opts.FollowSymlinks, globSet, discoveredChan, opts.Types, opts.TypesNot, opts.SortBy, opts.SortReverse, make(map[string]struct{}), errorChan)
 		}
 	}()
 
-	return outChan, nil
+	go func() {
+		defer close(filesChan)
+		defer close(walkDone)
+		if !sorted {
+			seq := 0
+			for path := range discoveredChan {
+				select {
+				case <-ctx.Done():
+					return
+				case filesChan <- searchTask{seq: seq, path: path}:
+				}
+				seq++
+			}
+			return
+		}
+
+		var list []string
+		for path := range discoveredChan {
+			list = append(list, path)
+		}
+		sortFiles(list, opts.SortBy, opts.SortReverse)
+		for seq, path := range list {
+			select {
+			case <-ctx.Done():
+				return
+			case filesChan <- searchTask{seq: seq, path: path}:
+			}
+		}
+	}()
+
+	return outChan, errorChan, nil
 }
 
 func walkDir(
@@ -203,6 +304,8 @@ func walkDir(
 	typesNot []string,
 	sortBy string,
 	sortReverse bool,
+	visited map[string]struct{},
+	errorChan chan<- SearchError,
 ) {
 	select {
 	case <-ctx.Done():
@@ -213,6 +316,20 @@ func walkDir(
 	if maxDepth > 0 && depth > maxDepth {
 		return
 	}
+	if followSymlinks {
+		canonical, err := filepath.Abs(dirPath)
+		if err != nil {
+			return
+		}
+		canonical, err = filepath.EvalSymlinks(canonical)
+		if err != nil {
+			return
+		}
+		if _, ok := visited[canonical]; ok {
+			return
+		}
+		visited[canonical] = struct{}{}
+	}
 
 	// Push current directory's ignore rules to the stack
 	stack.Push(dirPath)
@@ -220,6 +337,10 @@ func walkDir(
 
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
+		select {
+		case <-ctx.Done():
+		case errorChan <- SearchError{Path: dirPath, Err: err}:
+		}
 		return
 	}
 	sortDirEntries(dirPath, entries, sortBy, sortReverse)
@@ -267,7 +388,7 @@ func walkDir(
 		if isDir {
 			// Clone stack for subdirectories so changes to stack are scoped
 			subStack := stack.Clone()
-			walkDir(ctx, path, subStack, depth+1, maxDepth, followSymlinks, globSet, filesChan, types, typesNot, sortBy, sortReverse)
+			walkDir(ctx, path, subStack, depth+1, maxDepth, followSymlinks, globSet, filesChan, types, typesNot, sortBy, sortReverse, visited, errorChan)
 		} else {
 			if ignore.ShouldIgnoreByType(entry.Name(), types, typesNot) {
 				continue
@@ -279,6 +400,45 @@ func walkDir(
 			}
 		}
 	}
+}
+
+func sortFiles(files []string, sortBy string, reverse bool) {
+	info := make(map[string]os.FileInfo, len(files))
+	for _, path := range files {
+		if v, err := os.Stat(path); err == nil {
+			info[path] = v
+		}
+	}
+	sort.SliceStable(files, func(i, j int) bool {
+		a, b := files[i], files[j]
+		less := false
+		switch sortBy {
+		case "path":
+			less = a < b
+		case "size":
+			ai, aok := info[a]
+			bi, bok := info[b]
+			if !aok || !bok || ai.Size() == bi.Size() {
+				less = a < b
+			} else {
+				less = ai.Size() < bi.Size()
+			}
+		case "modified":
+			ai, aok := info[a]
+			bi, bok := info[b]
+			if !aok || !bok || ai.ModTime().Equal(bi.ModTime()) {
+				less = a < b
+			} else {
+				less = ai.ModTime().Before(bi.ModTime())
+			}
+		default:
+			less = a < b
+		}
+		if reverse {
+			return !less && a != b
+		}
+		return less
+	})
 }
 
 func sortDirEntries(dirPath string, entries []os.DirEntry, sortBy string, reverse bool) {

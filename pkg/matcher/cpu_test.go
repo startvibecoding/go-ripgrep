@@ -5,14 +5,14 @@ import (
 )
 
 func TestActiveSIMD(t *testing.T) {
-	t.Logf("Detected Active SIMD level: %s", ActiveSIMD)
+	t.Logf("Detected Active SIMD level: %s", ActiveSIMD())
 
 	// Test override
-	original := ActiveSIMD
-	defer func() { ActiveSIMD = original }()
+	original := ActiveSIMD()
+	defer func() { ForceSIMD(original) }()
 
 	ForceSIMD(SIMDNone)
-	if ActiveSIMD != SIMDNone {
-		t.Errorf("expected SIMDNone, got %v", ActiveSIMD)
+	if ActiveSIMD() != SIMDNone {
+		t.Errorf("expected SIMDNone, got %v", ActiveSIMD())
 	}
 }

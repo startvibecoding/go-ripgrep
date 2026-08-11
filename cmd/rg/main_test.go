@@ -193,3 +193,20 @@ func TestParseArgsOverrides(t *testing.T) {
 		})
 	}
 }
+
+func TestParseArgsAllowsEmptyShortReplace(t *testing.T) {
+	got, err := parseArgs([]string{"-r", "", "pattern"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if got.Pattern != "pattern" {
+		t.Fatalf("expected pattern %q, got %q", "pattern", got.Pattern)
+	}
+	if !got.HasReplace {
+		t.Fatal("expected HasReplace to be true")
+	}
+	if got.Replace != "" {
+		t.Fatalf("expected an empty replacement, got %q", got.Replace)
+	}
+}

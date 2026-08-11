@@ -1,6 +1,8 @@
 package matcher
 
 import (
+	"sync/atomic"
+
 	"golang.org/x/sys/cpu"
 )
 
@@ -27,23 +29,26 @@ func (s SIMDLevel) String() string {
 	}
 }
 
-// ActiveSIMD holds the detected SIMD capability of the current CPU.
-var ActiveSIMD SIMDLevel
+var activeSIMD atomic.Int32
+
+// ActiveSIMD returns the detected or forced SIMD capability.
+func ActiveSIMD() SIMDLevel {
+	return SIMDLevel(activeSIMD.Load())
+}
 
 func init() {
-	// Detect CPU capabilities at startup
+	level := SIMDNone
 	if cpu.X86.HasAVX2 {
-		ActiveSIMD = SIMDAVX2
+		level = SIMDAVX2
 	} else if cpu.X86.HasSSE42 {
-		ActiveSIMD = SIMDSSE42
+		level = SIMDSSE42
 	} else if cpu.ARM64.HasASIMD {
-		ActiveSIMD = SIMDNEON
-	} else {
-		ActiveSIMD = SIMDNone
+		level = SIMDNEON
 	}
+	activeSIMD.Store(int32(level))
 }
 
 // ForceSIMD overrides the active SIMD level (primarily for testing/benchmarking).
 func ForceSIMD(level SIMDLevel) {
-	ActiveSIMD = level
+	activeSIMD.Store(int32(level))
 }

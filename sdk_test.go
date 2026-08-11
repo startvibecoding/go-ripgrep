@@ -377,3 +377,132 @@ func TestSDKSearchMaxDepth(t *testing.T) {
 		t.Errorf("expected 2 files with MaxDepth=2, got %d", count2)
 	}
 }
+
+func TestSDKSearchFollowSymlinkCycleTerminates(t *testing.T) {
+	tmpDir := t.TempDir()
+	nested := filepath.Join(tmpDir, "nested")
+	if err := os.MkdirAll(nested, 0755); err != nil {
+		t.Fatalf("failed to create nested directory: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "match.txt"), []byte("needle\n"), 0644); err != nil {
+		t.Fatalf("failed to write match file: %v", err)
+	}
+	if err := os.Symlink(tmpDir, filepath.Join(nested, "loop")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	results, err := Search(ctx, []string{tmpDir}, Options{
+		Pattern:        "needle",
+		FollowSymlinks: true,
+		Threads:        1,
+	})
+	if err != nil {
+		t.Fatalf("search failed to initialize: %v", err)
+	}
+
+	count := 0
+	for range results {
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("expected one physical file result, got %d", count)
+	}
+}
+
+func TestSDKSearchWithErrorsReportsMissingPath(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	results, errors, err := SearchWithErrors(context.Background(), []string{missing}, Options{
+		Pattern: "needle",
+	})
+	if err != nil {
+		t.Fatalf("search failed to initialize: %v", err)
+	}
+
+	for range results {
+		t.Fatal("expected no results for a missing path")
+	}
+
+	var reported []SearchError
+	for searchErr := range errors {
+		reported = append(reported, searchErr)
+	}
+	if len(reported) != 1 {
+		t.Fatalf("expected one runtime error, got %d: %v", len(reported), reported)
+	}
+	if reported[0].Path != missing {
+		t.Fatalf("expected error path %q, got %q", missing, reported[0].Path)
+	}
+}
+
+func TestSDKSearchSortByPathAcrossDirectories(t *testing.T) {
+	tmpDir := t.TempDir()
+	left := filepath.Join(tmpDir, "z-dir")
+	right := filepath.Join(tmpDir, "a-dir")
+	if err := os.MkdirAll(left, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(right, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		filepath.Join(left, "a.txt"),
+		filepath.Join(right, "z.txt"),
+	} {
+		if err := os.WriteFile(path, []byte("needle\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	results, err := Search(context.Background(), []string{tmpDir}, Options{
+		Pattern: "needle",
+		SortBy:  "path",
+	})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	var paths []string
+	for result := range results {
+		paths = append(paths, result.Path)
+	}
+	want := []string{filepath.Join(right, "z.txt"), filepath.Join(left, "a.txt")}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("expected global path order %v, got %v", want, paths)
+	}
+}
+
+func TestSDKSearchSortBySizeAcrossDirectories(t *testing.T) {
+	tmpDir := t.TempDir()
+	smallDir := filepath.Join(tmpDir, "small")
+	largeDir := filepath.Join(tmpDir, "large")
+	if err := os.MkdirAll(smallDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(largeDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	small := filepath.Join(smallDir, "match.txt")
+	large := filepath.Join(largeDir, "match.txt")
+	if err := os.WriteFile(small, []byte("needle\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(large, []byte(strings.Repeat("x", 100)+"needle\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := Search(context.Background(), []string{tmpDir}, Options{
+		Pattern: "needle",
+		SortBy:  "size",
+	})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	var paths []string
+	for result := range results {
+		paths = append(paths, result.Path)
+	}
+	if !reflect.DeepEqual(paths, []string{small, large}) {
+		t.Fatalf("expected global size order [%s, %s], got %v", small, large, paths)
+	}
+}

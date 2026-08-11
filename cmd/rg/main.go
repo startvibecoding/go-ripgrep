@@ -207,6 +207,8 @@ func main() {
 			WithFilename:  cli.WithFilename && !cli.NoFilename,
 			WithColumnNum: cli.Column,
 			JSON:          cli.JSON,
+			OnlyMatching:  cli.OnlyMatching,
+			Count:         cli.Count,
 		}
 		p := printer.NewPrinter(os.Stdout, pConfig)
 		_ = p.PrintFileResult(*res)
@@ -246,11 +248,21 @@ func main() {
 	}
 
 	startTime := time.Now()
-	resultsChan, err := goriggrep.Search(context.Background(), cli.Paths, opts)
+	resultsChan, errorsChan, err := goriggrep.SearchWithErrors(context.Background(), cli.Paths, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error initializing search: %v\n", err)
 		os.Exit(2)
 	}
+
+	errorDone := make(chan int, 1)
+	go func() {
+		count := 0
+		for searchErr := range errorsChan {
+			count++
+			fmt.Fprintf(os.Stderr, "error: %s: %v\n", searchErr.Path, searchErr.Err)
+		}
+		errorDone <- count
+	}()
 
 	// Printer configuration
 	withFilename := false
@@ -310,10 +322,13 @@ func main() {
 		_ = p.PrintFileResult(res)
 	}
 
+	runtimeErrors := <-errorDone
 	elapsed := time.Since(startTime)
 	_ = p.PrintSummary(totalFiles, totalMatches, totalLines, elapsed)
 
-	if totalMatches > 0 {
+	if runtimeErrors > 0 {
+		os.Exit(2)
+	} else if totalMatches > 0 {
 		os.Exit(0)
 	} else {
 		os.Exit(1)
@@ -389,15 +404,16 @@ func parseArgs(args []string) (*CliArgs, error) {
 		}
 	}
 
-	// Helper: extract a value either from remaining runes or the next arg
-	extractValue := func(runes []rune, pos int, argIdx int) (string, int, int) {
+	// Helper: extract a value either from remaining runes or the next arg.
+	// The boolean distinguishes a missing value from an explicitly empty one.
+	extractValue := func(runes []rune, pos int, argIdx int) (string, int, int, bool) {
 		if pos+1 < len(runes) {
-			return string(runes[pos+1:]), len(runes), argIdx
+			return string(runes[pos+1:]), len(runes), argIdx, true
 		}
 		if argIdx+1 < len(args) {
-			return args[argIdx+1], pos, argIdx + 1
+			return args[argIdx+1], pos, argIdx + 1, true
 		}
-		return "", pos, argIdx
+		return "", pos, argIdx, false
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -453,8 +469,8 @@ func parseArgs(args []string) (*CliArgs, error) {
 				}
 
 				if f.needsValue {
-					val, newJ, newI := extractValue(runes, j, i)
-					if val == "" {
+					val, newJ, newI, found := extractValue(runes, j, i)
+					if !found {
 						return nil, fmt.Errorf("error: -%c requires a value", r)
 					}
 					j = newJ
