@@ -11,6 +11,8 @@ VERSION=$(shell git describe --tags --abbrev=0 2>/dev/null || echo "0.0.1")
 PRE_VERSION=$(if $(filter %-pre,$(VERSION)),$(VERSION),$(VERSION)-pre)
 LDFLAGS=-ldflags "-s -w -X main.version=$(VERSION)"
 GOBUILD_FLAGS=-trimpath -mod=vendor
+GOEXPERIMENT ?= simd
+GO_CMD=GOEXPERIMENT=$(GOEXPERIMENT) go
 DIST_DIR=dist
 CHECKSUM_FILE=$(DIST_DIR)/checksums.txt
 
@@ -54,6 +56,7 @@ help:
 	@echo "  npm-publish-pre  Publish pre-release packages (--tag next)"
 	@echo ""
 	@echo "Other targets:"
+	@echo "  GOEXPERIMENT=simd enabled for Go commands by default"
 	@echo "  install          Install via go install"
 	@echo "  test             Run tests"
 	@echo "  fmt              Format code"
@@ -65,50 +68,50 @@ help:
 
 # Build for current platform
 build:
-	go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rg
+	$(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME) ./cmd/rg
 
 # Platform builds
 build-linux:
 	@echo "Building for Linux..."
 	@mkdir -p bin
-	GOOS=linux GOARCH=amd64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-amd64 ./cmd/rg
-	GOOS=linux GOARCH=arm64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-arm64 ./cmd/rg
-	GOOS=linux GOARCH=loong64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-loong64 ./cmd/rg
+	GOOS=linux GOARCH=amd64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-amd64 ./cmd/rg
+	GOOS=linux GOARCH=arm64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-arm64 ./cmd/rg
+	GOOS=linux GOARCH=loong64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-loong64 ./cmd/rg
 	@echo "Compressing Linux amd64 binary with UPX..."
 	$(UPX_CMD) bin/$(BINARY_NAME)-linux-amd64
 
 build-linux-loong64:
 	@echo "Building for Linux LoongArch64..."
 	@mkdir -p bin
-	GOOS=linux GOARCH=loong64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-loong64 ./cmd/rg
+	GOOS=linux GOARCH=loong64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-loong64 ./cmd/rg
 
 # musl: static build with CGO_ENABLED=0
 build-linux-musl:
 	@echo "Building for Linux musl..."
 	@mkdir -p bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-musl-amd64 ./cmd/rg
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-linux-musl-amd64 ./cmd/rg
 	@echo "Compressing Linux musl binary with UPX..."
 	$(UPX_CMD) bin/$(BINARY_NAME)-linux-musl-amd64
 
 build-darwin:
 	@echo "Building for macOS..."
 	@mkdir -p bin
-	GOOS=darwin GOARCH=amd64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-darwin-amd64 ./cmd/rg
-	GOOS=darwin GOARCH=arm64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-darwin-arm64 ./cmd/rg
+	GOOS=darwin GOARCH=amd64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-darwin-amd64 ./cmd/rg
+	GOOS=darwin GOARCH=arm64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-darwin-arm64 ./cmd/rg
 
 build-windows:
 	@echo "Building for Windows..."
 	@mkdir -p bin
-	GOOS=windows GOARCH=amd64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-windows-amd64.exe ./cmd/rg
-	GOOS=windows GOARCH=arm64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-windows-arm64.exe ./cmd/rg
+	GOOS=windows GOARCH=amd64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-windows-amd64.exe ./cmd/rg
+	GOOS=windows GOARCH=arm64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-windows-arm64.exe ./cmd/rg
 	@echo "Compressing Windows amd64 binary with UPX..."
 	$(UPX_CMD) bin/$(BINARY_NAME)-windows-amd64.exe
 
 build-freebsd:
 	@echo "Building for FreeBSD..."
 	@mkdir -p bin
-	GOOS=freebsd GOARCH=amd64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-freebsd-amd64 ./cmd/rg
-	GOOS=freebsd GOARCH=arm64 go build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-freebsd-arm64 ./cmd/rg
+	GOOS=freebsd GOARCH=amd64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-freebsd-amd64 ./cmd/rg
+	GOOS=freebsd GOARCH=arm64 $(GO_CMD) build $(GOBUILD_FLAGS) $(LDFLAGS) -o bin/$(BINARY_NAME)-freebsd-arm64 ./cmd/rg
 
 # Build all platforms
 build-all: build-linux build-linux-musl build-darwin build-windows build-freebsd
@@ -118,16 +121,16 @@ build-all: build-linux build-linux-musl build-darwin build-windows build-freebsd
 
 # Install
 install:
-	go install -mod=vendor $(GOBUILD_FLAGS) $(LDFLAGS) ./cmd/rg
+	$(GO_CMD) install -mod=vendor $(GOBUILD_FLAGS) $(LDFLAGS) ./cmd/rg
 
 # Test
 test:
-	go test -v -race -mod=vendor ./...
+	$(GO_CMD) test -v -race -mod=vendor ./...
 
 # Format
 fmt:
 	gofmt -w .
-	go imports -w . 2>/dev/null || go fmt ./...
+	go imports -w . 2>/dev/null || $(GO_CMD) fmt ./...
 
 # Clean
 clean:

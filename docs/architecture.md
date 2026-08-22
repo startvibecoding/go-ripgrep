@@ -286,6 +286,6 @@ This ensures immediate termination when the context is cancelled.
 
 ### Trade-offs
 
-- **SIMD optimization**: Architecture-specific SIMD instructions are implemented via Go Assembly (`.s` files) — featuring AVX2 vector searches on `amd64` and NEON vector searches on `arm64` (such as Apple Silicon and ARM servers) with zero memory allocations, delivering up to a 15x+ speedup on ASCII patterns (see [Alignment Roadmap](alignment-roadmap.md) for details).
+- **Byte-search optimization**: Matcher hot paths use Go's standard-library byte search, which delegates to the toolchain's platform-optimized implementation without project-specific assembly or CPU feature dispatch.
 - **No PCRE2 support**: Go uses RE2 syntax; PCRE2 features (lookarounds, backreferences) are omitted as they require linking to C libraries (CGO).
-- **Performance**: With handwritten AVX2 and NEON vectorization, go-ripgrep bridges the performance gap compared to the Rust original, executing extremely fast parallel processing with pure-Go, zero-alloc paths.
+- **Performance**: Go 1.27's standard library and compiler provide the low-level optimization while go-ripgrep keeps the matching implementation portable across supported targets.

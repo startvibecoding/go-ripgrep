@@ -2,7 +2,7 @@
 
 A high-performance line-oriented search tool written in Go — a pure Go port of [ripgrep](https://github.com/BurntSushi/ripgrep). It provides both a CLI tool (`rg`) compatible with ripgrep's interface and a Go SDK for programmatic use.
 
-[![Go Version](https://img.shields.io/badge/Go%201.26+-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go%201.27+-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## Features
@@ -312,7 +312,7 @@ make npm-publish-all
 |---------|----------------|-----------------|
 | Language | Rust | Go |
 | Regex engine | Rust `regex` crate | Go `regexp` stdlib |
-| SIMD optimization | Yes | Yes (AVX2 for amd64, NEON for arm64) |
+| SIMD optimization | Yes | Go 1.27 standard-library byte search |
 | PCRE2 support | Yes | No |
 | .gitignore support | Yes | Yes |
 | JSON output | Yes | Yes |

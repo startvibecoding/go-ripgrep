@@ -2,7 +2,7 @@
 
 用 Go 语言编写的高性能面向行的搜索工具 —— [ripgrep](https://github.com/BurntSushi/ripgrep) 的纯 Go 移植版本。它既提供了与 ripgrep 接口兼容的 CLI 工具 (`rg`)，也提供了供编程使用的 Go SDK。
 
-[![Go Version](https://img.shields.io/badge/Go%201.26+-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go%201.27+-00ADD8?style=flat&logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## 特性
@@ -311,7 +311,7 @@ make npm-publish-all
 |------|----------------|-----------------|
 | 语言 | Rust | Go |
 | 正则引擎 | Rust `regex` crate | Go `regexp` 标准库 |
-| SIMD 优化 | 是 | 是 (amd64 使用 AVX2，arm64 使用 NEON) |
+| SIMD 优化 | 是 | Go 1.27 标准库字节搜索 |
 | PCRE2 支持 | 是 | 否 |
 | .gitignore 支持 | 是 | 是 |
 | JSON 输出 | 是 | 是 |

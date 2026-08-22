@@ -5,8 +5,8 @@ Guidance for AI coding agents working in this repository. Read this before explo
 ## Project snapshot
 
 - **What it is:** `go-ripgrep` — a pure-Go port of [ripgrep](https://github.com/BurntSushi/ripgrep). It ships both a CLI tool (`rg`) that mirrors ripgrep's interface and an embeddable Go SDK.
-- **Language:** Go (module requires Go **1.26+**, see `go.mod`).
-- **Dependencies:** Standard library plus `golang.org/x/sys` for CPU feature detection. Keep dependencies limited to this unless there's a strong reason.
+- **Language:** Go (module requires Go **1.27+**, see `go.mod`).
+- **Dependencies:** Go standard library only. Keep dependencies limited to this unless there's a strong reason.
 - **Vendoring:** All dependencies are vendored in `vendor/` to avoid supply chain attacks. Always build and test with `-mod=vendor` (enforced in `Makefile`). When adding/updating deps, run `go mod vendor` and commit the `vendor/` directory.
 - **Distribution:** Single static binary; cross-compiled for Linux (amd64/arm64/loong64), macOS (amd64/arm64), Windows (amd64/arm64); also published as npm packages.
 - **License:** MIT.
@@ -53,7 +53,7 @@ npm packaging: `make npm-version`, `make npm-packages`, `make npm-pack`, `make n
 ## Coding conventions and working rules
 
 - Format with `gofmt`/`goimports` before committing (`make fmt`). Code must pass `go vet ./...` cleanly.
-- Keep the dependency footprint minimal; do not add third-party dependencies beyond the existing official `golang.org/x/sys` use without strong justification.
+- Keep the dependency footprint minimal; do not add third-party dependencies without strong justification.
 - Match existing style: small focused packages under `pkg/`, table-driven tests in `*_test.go` next to the code.
 - Add/extend tests for behavior changes — unit tests in the relevant `pkg/` and end-to-end coverage in `tests/integration_test.go`.
 - Maintain ripgrep CLI compatibility: when touching `cmd/rg/main.go`, keep flag names/semantics aligned with ripgrep and update `docs/cli-reference.md`.

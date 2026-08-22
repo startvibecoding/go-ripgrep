@@ -1,6 +1,6 @@
 # Alignment Roadmap: Bridging the Gap with Rust ripgrep
 
-This document outlines the design and implementation roadmap to align go-ripgrep's features, performance, and behavior with the original Rust implementation, fulfilling the core architectural guidelines: pure Go (no CGO), multi-architecture SIMD optimization, identical ignore logic, and full-coverage test migration.
+This document outlines the design and implementation roadmap to align go-ripgrep's features, performance, and behavior with the original Rust implementation, fulfilling the core architectural guidelines: pure Go (no CGO), portable standard-library optimizations, identical ignore logic, and full-coverage test migration.
 
 ## 1. Behavior and CLI Consistency (COMPLETED)
 
@@ -14,20 +14,16 @@ Ensure that for all supported subset features, the command-line options, overrid
 
 ---
 
-## 2. Pure Go SIMD Optimization (Go ASM) (COMPLETED)
+## 2. Standard-Library Byte Search (COMPLETED)
 
 ### Goal
-Accelerate search performance using architecture-specific SIMD instruction sets via Go Assembly, with safe runtime features detection and scalar fallback (retrograde).
+Use Go 1.27's maintained standard-library implementation for byte-search hot paths while keeping builds portable and free of project-specific assembly.
 
 ### Implementation Strategy
-- **Go Assembly (`.s` files)**:
-  - Write AVX2 and SSE4.2 vector search implementations for `amd64`. [DONE]
-  - Write NEON vector search implementations for `arm64`.
-- **Key Vectorized Components**:
-  - `memchr` / `memchr2` equivalent: Fast scanning of double-byte and single-byte needles (e.g. searching for newline characters `\n` or single-character patterns). [DONE - implemented custom highly optimized AVX2 `IndexByte2` for double needles]
-- **CPU Feature Detection**:
-  - Use runtime CPU feature checks to detect hardware features at startup. [DONE]
-  - Dynamically select the assembly routine or fall back to an optimized pure Go scalar loop. [DONE]
+- `matcher.IndexByte2` delegates each needle lookup to `bytes.IndexByte`, which uses Go's platform-optimized `internal/bytealg` implementation.
+- The scalar implementation remains available as `IndexByte2Generic` for deterministic tests and benchmarks.
+- Remove architecture-specific `.s` files, CPU feature detection, and runtime dispatch from the project.
+- Go 1.27's `simd` and `simd/archsimd` packages remain opt-in experiments. The Makefile enables `GOEXPERIMENT=simd` by default for toolchain consistency, but the project does not import those experimental APIs.
 
 ---
 
@@ -70,6 +66,6 @@ Achieve behavior validation by porting original Rust ripgrep integration and reg
 ## 6. Current Status & Achievements
 
 All key items on our alignment roadmap have been fully designed, implemented, and verified:
-1. **15x Speedup**: Core matchers (like case-insensitive ASCII fixed matching) utilize handwritten Go Assembly AVX2 (`IndexByte2`) with zero allocations and lightning-fast dual-needle scanning.
+1. **Portable byte search**: Core matchers (like case-insensitive ASCII fixed matching) use Go 1.27's optimized standard-library byte search without project-specific assembly.
 2. **Correctness**: Parent climbing, global gitignore loading, complex capture-group regex replacement (`-r`), and file type filtering (`-t`/`-T`) match the Rust original behavior perfectly.
 3. **Robustness**: 100% test coverage with direct integration ports of original Rust feature test cases.

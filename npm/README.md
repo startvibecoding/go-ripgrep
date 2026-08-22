@@ -1,6 +1,6 @@
 # @startvibecoding/go-ripgrep (NPM Installer)
 
-Pure Go implementation of [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) with handwritten AVX2 SIMD optimizations, zero-allocation fast-paths, and zero CGO dependencies.
+Pure Go implementation of [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) using Go 1.27 standard-library optimizations and zero CGO dependencies.
 
 ## Installation
 
@@ -19,7 +19,7 @@ npx @startvibecoding/go-ripgrep --help
 ## Features
 
 - **No CGO Required**: Pure Go static binary, easy single-binary deployment.
-- **AVX2 Acceleration**: Handwritten Go Assembly vector instructions for fast ASCII searches (up to 15x speedup).
+- **Standard-library acceleration**: Byte searches use Go's optimized standard-library implementation on supported platforms.
 - **Match Replacement**: Full regex and literal matching replacement (`-r` / `--replace`).
 - **File Type Filtering**: Pre-configured file extension rules (e.g. `-t go`, `-T rust`).
 - **Ignore climbed trees**: Correct climbing and parsing of nested `.gitignore`, `.ignore`, `.rgignore` rules.

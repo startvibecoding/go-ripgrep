@@ -4,7 +4,7 @@ This guide covers installation and basic usage of go-ripgrep.
 
 ## Prerequisites
 
-- Go 1.26 or later (for building from source)
+- Go 1.27 or later (for building from source)
 - Node.js 14+ (for npm installation)
 
 ## Installation
