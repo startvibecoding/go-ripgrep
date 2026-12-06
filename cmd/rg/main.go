@@ -18,8 +18,9 @@ import (
 )
 
 type CliArgs struct {
-	Pattern string
-	Paths   []string
+	Pattern    string
+	PatternSet bool
+	Paths      []string
 
 	CaseInsensitive bool
 	WordRegexp      bool
@@ -30,6 +31,7 @@ type CliArgs struct {
 	Hidden         bool
 	FollowSymlinks bool
 	MaxDepth       int
+	MaxDepthSet    bool
 	Globs          []string
 	Types          []string
 	TypesNot       []string
@@ -62,7 +64,7 @@ type CliArgs struct {
 	Version bool
 }
 
-const version = "0.0.1"
+var version = "0.0.1"
 
 const helpMessage = `go-ripgrep (rg) recursively searches your directory for a regex pattern.
 
@@ -143,7 +145,12 @@ func main() {
 		os.Exit(0)
 	}
 
-	if cli.Pattern == "" {
+	if err := validateCliArgs(cli); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(2)
+	}
+
+	if !cli.PatternSet {
 		fmt.Fprintln(os.Stderr, "error: PATTERN is required. See 'rg --help'.")
 		os.Exit(2)
 	}
@@ -190,7 +197,11 @@ func main() {
 			fmt.Fprintf(os.Stderr, "error compiling pattern: %v\n", err)
 			os.Exit(2)
 		}
-		s := searcher.NewSearcher(m, cli.BeforeContext, cli.AfterContext, cli.MaxCount, cli.InvertMatch)
+		beforeContext, afterContext, maxCount := cli.BeforeContext, cli.AfterContext, cli.MaxCount
+		if cli.Quiet {
+			beforeContext, afterContext, maxCount = 0, 0, 1
+		}
+		s := searcher.NewSearcher(m, beforeContext, afterContext, maxCount, cli.InvertMatch)
 		if cli.HasReplace {
 			s.SetReplace(cli.Replace)
 		}
@@ -206,12 +217,15 @@ func main() {
 			WithLineNum:   lineNumbersEnabled,
 			WithFilename:  cli.WithFilename && !cli.NoFilename,
 			WithColumnNum: cli.Column,
-			JSON:          cli.JSON,
+			JSON:          cli.JSON && !cli.Count,
 			OnlyMatching:  cli.OnlyMatching,
 			Count:         cli.Count,
 		}
 		p := printer.NewPrinter(os.Stdout, pConfig)
-		_ = p.PrintFileResult(*res)
+		if err := p.PrintFileResult(*res); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing output: %v\n", err)
+			os.Exit(2)
+		}
 
 		if res.Stats.Matches > 0 {
 			os.Exit(0)
@@ -234,6 +248,7 @@ func main() {
 		Hidden:         cli.Hidden,
 		FollowSymlinks: cli.FollowSymlinks,
 		MaxDepth:       cli.MaxDepth,
+		MaxDepthSet:    cli.MaxDepthSet,
 		Globs:          cli.Globs,
 		Types:          cli.Types,
 		TypesNot:       cli.TypesNot,
@@ -248,7 +263,9 @@ func main() {
 	}
 
 	startTime := time.Now()
-	resultsChan, errorsChan, err := goriggrep.SearchWithErrors(context.Background(), cli.Paths, opts)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resultsChan, errorsChan, err := goriggrep.SearchWithErrors(ctx, cli.Paths, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error initializing search: %v\n", err)
 		os.Exit(2)
@@ -300,7 +317,7 @@ func main() {
 		WithLineNum:   lineNumbersEnabled,
 		WithFilename:  withFilename,
 		WithColumnNum: cli.Column,
-		JSON:          cli.JSON,
+		JSON:          cli.JSON && !cli.Count,
 		OnlyMatching:  cli.OnlyMatching,
 		Count:         cli.Count,
 	}
@@ -313,19 +330,38 @@ func main() {
 
 	totalFiles := 0
 	totalMatches := 0
-	totalLines := 0
+	totalOccurrences := 0
+	totalBytes := int64(0)
+	quietMatched := false
 
 	for res := range resultsChan {
 		totalFiles++
 		totalMatches += res.Stats.Matches
-		totalLines += res.Stats.SearchedLines
-		_ = p.PrintFileResult(res)
+		totalOccurrences += res.Stats.MatchOccurrences
+		totalBytes += res.Stats.BytesSearched
+		if cli.Quiet && res.Stats.Matches > 0 {
+			quietMatched = true
+			cancel()
+			for range resultsChan {
+			}
+			break
+		}
+		if err := p.PrintFileResult(res); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing output: %v\n", err)
+			os.Exit(2)
+		}
 	}
 
 	runtimeErrors := <-errorDone
 	elapsed := time.Since(startTime)
-	_ = p.PrintSummary(totalFiles, totalMatches, totalLines, elapsed)
+	if err := p.PrintSummaryStats(totalFiles, totalMatches, totalOccurrences, totalBytes, elapsed); err != nil {
+		fmt.Fprintf(os.Stderr, "error writing output: %v\n", err)
+		os.Exit(2)
+	}
 
+	if quietMatched {
+		os.Exit(0)
+	}
 	if runtimeErrors > 0 {
 		os.Exit(2)
 	} else if totalMatches > 0 {
@@ -390,7 +426,7 @@ func parseArgs(args []string) (*CliArgs, error) {
 		{long: "context", short: 'C', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.BeforeContext = v; c.AfterContext = v })},
 		{long: "max-count", short: 'm', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.MaxCount = v })},
 		{long: "threads", short: 'j', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.Threads = v })},
-		{long: "max-depth", needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.MaxDepth = v })},
+		{long: "max-depth", needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.MaxDepth = v; c.MaxDepthSet = true })},
 	}
 
 	// Build lookup maps
@@ -416,20 +452,26 @@ func parseArgs(args []string) (*CliArgs, error) {
 		return "", pos, argIdx, false
 	}
 
+	endOfFlags := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 
+		if !endOfFlags && arg == "--" {
+			endOfFlags = true
+			continue
+		}
+
 		// Special early-exit flags
-		if arg == "-h" || arg == "--help" {
+		if !endOfFlags && (arg == "-h" || arg == "--help") {
 			cli.Help = true
 			return cli, nil
 		}
-		if arg == "-V" || arg == "--version" {
+		if !endOfFlags && (arg == "-V" || arg == "--version") {
 			cli.Version = true
 			return cli, nil
 		}
 
-		if strings.HasPrefix(arg, "--") {
+		if !endOfFlags && strings.HasPrefix(arg, "--") {
 			name := arg[2:]
 			value := ""
 			hasValue := false
@@ -457,9 +499,12 @@ func parseArgs(args []string) (*CliArgs, error) {
 					return nil, err
 				}
 			} else {
+				if hasValue {
+					return nil, fmt.Errorf("error: --%s does not take a value", f.long)
+				}
 				_ = f.apply(cli, "")
 			}
-		} else if strings.HasPrefix(arg, "-") && arg != "-" {
+		} else if !endOfFlags && strings.HasPrefix(arg, "-") && arg != "-" {
 			runes := []rune(arg[1:])
 			for j := 0; j < len(runes); j++ {
 				r := runes[j]
@@ -484,8 +529,9 @@ func parseArgs(args []string) (*CliArgs, error) {
 			}
 		} else {
 			// Positional arguments
-			if cli.Pattern == "" {
+			if !cli.PatternSet {
 				cli.Pattern = arg
+				cli.PatternSet = true
 			} else {
 				cli.Paths = append(cli.Paths, arg)
 			}
@@ -496,6 +542,42 @@ func parseArgs(args []string) (*CliArgs, error) {
 }
 
 // intFlag wraps a func(*CliArgs, int) as a func(*CliArgs, string) error for use in flagDef.
+func validateCliArgs(cli *CliArgs) error {
+	if cli.BeforeContext < 0 {
+		return fmt.Errorf("before-context must be non-negative")
+	}
+	if cli.AfterContext < 0 {
+		return fmt.Errorf("after-context must be non-negative")
+	}
+	if cli.MaxCount < 0 {
+		return fmt.Errorf("max-count must be non-negative")
+	}
+	if cli.MaxDepth < 0 {
+		return fmt.Errorf("max-depth must be non-negative")
+	}
+	switch cli.Color {
+	case "always", "never", "auto":
+	default:
+		return fmt.Errorf("invalid color option %q", cli.Color)
+	}
+	switch cli.SortBy {
+	case "", "none", "path", "modified", "size":
+	default:
+		return fmt.Errorf("invalid sort option %q", cli.SortBy)
+	}
+	for _, typeName := range cli.Types {
+		if !ignore.IsKnownType(typeName) {
+			return fmt.Errorf("unrecognized file type: %s", typeName)
+		}
+	}
+	for _, typeName := range cli.TypesNot {
+		if !ignore.IsKnownType(typeName) {
+			return fmt.Errorf("unrecognized file type: %s", typeName)
+		}
+	}
+	return nil
+}
+
 func intFlag(set func(*CliArgs, int)) func(*CliArgs, string) error {
 	return func(c *CliArgs, v string) error {
 		val, err := strconv.Atoi(v)

@@ -44,3 +44,16 @@ func TestGlobSetMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestMatchGlobFilterDirTrailingSlash(t *testing.T) {
+	gs, err := NewGlobSet([]string{"!vendor/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gs.MatchGlobFilterDir("vendor/") {
+		t.Fatal("expected directory-only negated glob to exclude vendor/")
+	}
+	if gs.MatchGlobFilterDir("src/") {
+		t.Fatal("did not expect src/ to be excluded")
+	}
+}

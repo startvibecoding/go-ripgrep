@@ -16,11 +16,11 @@ cat FILE | rg [OPTIONS] PATTERN
 
 ### `PATTERN`
 
-The search pattern. By default, this is interpreted as a regular expression. Use `-F` to treat it as a literal string.
+The search pattern. By default, this is interpreted as a regular expression. Use `-F` to treat it as a literal string. An empty pattern is valid. Use `--` before a pattern that starts with `-`.
 
 ### `PATH...`
 
-One or more files or directories to search. Defaults to the current directory (`.`) if not specified. Use `-` to read from stdin.
+One or more files or directories to search. Defaults to the current directory (`.`) if not specified. Use `-` to read from stdin. Explicitly named files bypass ignore, type, and glob filters.
 
 ## Options
 
@@ -187,7 +187,7 @@ Sort search results sequentially instead of concurrently. The options are:
 - `size` — Sort by file size
 - `none` — Do not sort (default)
 
-**Note:** Specifying `--sort` forces the search to run on a single worker thread to guarantee correct order.
+**Note:** Specifying `--sort` buffers file discovery and emits results in order. File searches may still run on multiple workers.
 
 ```bash
 rg --sort path "pattern"      # Sort results alphabetically by path
@@ -319,11 +319,13 @@ Output format:
 
 ```json
 {"type":"begin","data":{"path":{"text":"file.go"}}}
-{"type":"match","data":{"path":{"text":"file.go"},"lines":{"text":"matched line"},"line_number":10,"submatches":[{"match":{"text":"pattern"},"start":5,"end":12}]}}
-{"type":"context","data":{"path":{"text":"file.go"},"lines":{"text":"context line"},"line_number":11,"submatches":[]}}
-{"type":"end","data":{"path":{"text":"file.go"},"binary":false,"stats":{"searched_lines":100,"matches":1}}}
-{"type":"summary","data":{"stats":{"elapsed":{"secs":0,"nanos":123456},"searched_lines":1000,"matches":10}}}
+{"type":"match","data":{"path":{"text":"file.go"},"lines":{"text":"matched line\n"},"line_number":10,"absolute_offset":120,"submatches":[{"match":{"text":"pattern"},"start":5,"end":12}]}}
+{"type":"context","data":{"path":{"text":"file.go"},"lines":{"text":"context line\n"},"line_number":11,"absolute_offset":133,"submatches":[]}}
+{"type":"end","data":{"path":{"text":"file.go"},"binary_offset":null,"stats":{"elapsed":{"secs":0,"nanos":123456,"human":"0.000123s"},"searches":1,"searches_with_match":1,"bytes_searched":1000,"bytes_printed":0,"matched_lines":1,"matches":1}}}
+{"type":"summary","data":{"elapsed_total":{"secs":0,"nanos":123456,"human":"0.000123s"},"stats":{"elapsed":{"secs":0,"nanos":123456,"human":"0.000123s"},"searches":1,"searches_with_match":1,"bytes_searched":1000,"bytes_printed":0,"matched_lines":1,"matches":1}}}
 ```
+
+Paths and content containing invalid UTF-8 are represented with `{"bytes":"<base64>"}` instead of `{"text":"..."}`.
 
 ### Performance Options
 

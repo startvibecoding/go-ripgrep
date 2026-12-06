@@ -1,10 +1,17 @@
 package goriggrep
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -146,7 +153,7 @@ func TestSDKSearchPositiveGlobTraversesDirectories(t *testing.T) {
 	}
 }
 
-func TestSDKSearchExplicitFileRespectsTypeFilters(t *testing.T) {
+func TestSDKSearchExplicitFileBypassesTypeFilters(t *testing.T) {
 	tmpDir := t.TempDir()
 	textFile := filepath.Join(tmpDir, "notes.txt")
 	if err := os.WriteFile(textFile, []byte("needle\n"), 0644); err != nil {
@@ -161,8 +168,15 @@ func TestSDKSearchExplicitFileRespectsTypeFilters(t *testing.T) {
 		t.Fatalf("search failed to initialize: %v", err)
 	}
 
+	var count int
 	for res := range resultsChan {
-		t.Fatalf("expected no results, got %+v", res)
+		count++
+		if res.Path != textFile {
+			t.Fatalf("expected explicit file %q, got %q", textFile, res.Path)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("expected one result for an explicitly named file, got %d", count)
 	}
 }
 
@@ -504,5 +518,242 @@ func TestSDKSearchSortBySizeAcrossDirectories(t *testing.T) {
 	}
 	if !reflect.DeepEqual(paths, []string{small, large}) {
 		t.Fatalf("expected global size order [%s, %s], got %v", small, large, paths)
+	}
+}
+
+func TestSDKSearchSkipsSpecialFilesAndHonorsSymlinkMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("FIFO test requires Unix")
+	}
+	tmpDir := t.TempDir()
+	root := filepath.Join(tmpDir, "root")
+	if err := os.Mkdir(root, 0755); err != nil {
+		t.Fatal(err)
+	}
+	regular := filepath.Join(root, "regular.txt")
+	if err := os.WriteFile(regular, []byte("needle\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(tmpDir, "target.txt")
+	if err := os.WriteFile(target, []byte("needle\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link.txt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	fifo := filepath.Join(root, "fifo")
+	if err := exec.Command("mkfifo", fifo).Run(); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	results, err := Search(ctx, []string{root}, Options{Pattern: "needle", Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for result := range results {
+		paths = append(paths, result.Path)
+	}
+	if want := []string{regular}; !reflect.DeepEqual(paths, want) {
+		t.Fatalf("expected only %v without following symlinks, got %v", want, paths)
+	}
+
+	results, err = Search(context.Background(), []string{root}, Options{Pattern: "needle", FollowSymlinks: true, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths = nil
+	for result := range results {
+		paths = append(paths, result.Path)
+	}
+	want := []string{link, regular}
+	sort.Strings(paths)
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("expected link and regular paths, got %v", paths)
+	}
+}
+
+func TestSDKSearchWithErrorsAllowsSequentialDraining(t *testing.T) {
+	paths := []string{
+		"/definitely/missing/1",
+		"/definitely/missing/2",
+		"/definitely/missing/3",
+		"/definitely/missing/4",
+		"/definitely/missing/5",
+	}
+	results, errors, err := SearchWithErrors(context.Background(), paths, Options{Pattern: "x", Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan int, 1)
+	go func() {
+		for range results {
+		}
+		count := 0
+		for range errors {
+			count++
+		}
+		done <- count
+	}()
+	select {
+	case count := <-done:
+		if count != len(paths) {
+			t.Fatalf("expected %d errors, got %d", len(paths), count)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("search deadlocked while draining errors after results")
+	}
+}
+
+func TestSDKSearchExplicitMaxDepthZeroSkipsDirectories(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(tmpDir, "root.txt"), []byte("needle\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	results, err := Search(context.Background(), []string{tmpDir}, Options{
+		Pattern: "needle", MaxDepth: 0, MaxDepthSet: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for result := range results {
+		t.Fatalf("expected no results at explicit max-depth zero, got %+v", result)
+	}
+}
+
+func TestSDKSearchDirectoryOnlyGlob(t *testing.T) {
+	tmpDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(tmpDir, "vendor"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(tmpDir, "a.txt"), filepath.Join(tmpDir, "vendor", "v.txt")} {
+		if err := os.WriteFile(path, []byte("needle\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	results, err := Search(context.Background(), []string{tmpDir}, Options{
+		Pattern: "needle", Globs: []string{"!vendor/"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for result := range results {
+		if filepath.Base(result.Path) != "a.txt" {
+			t.Fatalf("expected vendor directory to be excluded, got %q", result.Path)
+		}
+	}
+}
+
+func TestSearchRejectsNegativeContext(t *testing.T) {
+	_, _, err := SearchWithErrors(context.Background(), []string{"."}, Options{
+		Pattern: "x", BeforeContext: -1,
+	})
+	if err == nil {
+		t.Fatal("expected negative before-context to be rejected")
+	}
+}
+
+func TestSearchErrorUnwrap(t *testing.T) {
+	sentinel := errors.New("sentinel")
+	searchErr := SearchError{Path: "file.txt", Err: sentinel}
+	if !errors.Is(searchErr, sentinel) {
+		t.Fatal("expected SearchError to unwrap its underlying error")
+	}
+	if got := searchErr.Error(); !strings.Contains(got, "file.txt") || !strings.Contains(got, "sentinel") {
+		t.Fatalf("expected path and cause in error text, got %q", got)
+	}
+}
+
+func TestSearchWithErrorsCancellationReleasesErrorForwarder(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	paths := []string{"/missing/sdk/cancel/1", "/missing/sdk/cancel/2", "/missing/sdk/cancel/3"}
+	results, errs, err := SearchWithErrors(ctx, paths, Options{Pattern: "x", Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range results {
+	}
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		for range errs {
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("error channel did not close after cancellation")
+	}
+}
+
+func TestSDKSearchZipEmitsPartialResultsAndErrors(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	good, err := zw.Create("good.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = good.Write([]byte("needle\n"))
+	bad, err := zw.Create("bad.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = bad.Write([]byte("bad\n"))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	data := buf.Bytes()
+	localSig := []byte{'P', 'K', 3, 4}
+	firstLocal := bytes.Index(data, localSig)
+	if firstLocal < 0 {
+		t.Fatal("missing first local header")
+	}
+	secondLocalRel := bytes.Index(data[firstLocal+4:], localSig)
+	if secondLocalRel < 0 {
+		t.Fatal("missing second local header")
+	}
+	secondLocal := firstLocal + 4 + secondLocalRel
+	binary.LittleEndian.PutUint16(data[secondLocal+8:secondLocal+10], 99)
+	centralSig := []byte{'P', 'K', 1, 2}
+	firstCentral := bytes.Index(data, centralSig)
+	if firstCentral < 0 {
+		t.Fatal("missing first central header")
+	}
+	secondCentralRel := bytes.Index(data[firstCentral+4:], centralSig)
+	if secondCentralRel < 0 {
+		t.Fatal("missing second central header")
+	}
+	secondCentral := firstCentral + 4 + secondCentralRel
+	binary.LittleEndian.PutUint16(data[secondCentral+10:secondCentral+12], 99)
+
+	path := filepath.Join(t.TempDir(), "test.zip")
+	if err := os.WriteFile(path, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	results, errs, err := SearchWithErrors(context.Background(), []string{path}, Options{
+		Pattern: "needle", SearchZip: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var matches []string
+	for result := range results {
+		matches = append(matches, result.Path)
+	}
+	var searchErrors []SearchError
+	for searchErr := range errs {
+		searchErrors = append(searchErrors, searchErr)
+	}
+	if want := []string{path + "//good.txt"}; !reflect.DeepEqual(matches, want) {
+		t.Fatalf("expected valid ZIP entry results %v, got %v", want, matches)
+	}
+	if len(searchErrors) != 1 || !strings.Contains(searchErrors[0].Error(), "bad.txt") {
+		t.Fatalf("expected bad entry error, got %v", searchErrors)
 	}
 }

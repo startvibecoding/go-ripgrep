@@ -3,6 +3,7 @@ package printer
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -132,5 +133,66 @@ func TestPrinterJSON(t *testing.T) {
 	}
 	if endMsg.Type != "end" {
 		t.Errorf("expected third message type 'end', got %q", endMsg.Type)
+	}
+}
+
+func TestPrinterJSONSchemaMetadata(t *testing.T) {
+	var buf bytes.Buffer
+	p := NewPrinter(&buf, Config{JSON: true})
+	res := FileResult{
+		Path: "test.txt",
+		Matches: []SearchMatch{{
+			Line:       "match match",
+			LineEnding: "\n",
+			LineNum:    3,
+			Offset:     42,
+			Submatches: []Submatch{{Start: 0, End: 5, Text: "match"}, {Start: 6, End: 11, Text: "match"}},
+		}},
+		Stats: FileStats{Matches: 1, MatchOccurrences: 2, BytesSearched: 12},
+	}
+	if err := p.PrintFileResult(res); err != nil {
+		t.Fatal(err)
+	}
+	output := buf.String()
+	for _, want := range []string{
+		`"lines":{"text":"match match\n"}`,
+		`"absolute_offset":42`,
+		`"binary_offset":null`,
+		`"matched_lines":1`,
+		`"matches":2`,
+		`"bytes_searched":12`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("JSON output missing %s:\n%s", want, output)
+		}
+	}
+}
+
+func TestPrinterJSONUsesBase64ForInvalidUTF8(t *testing.T) {
+	var buf bytes.Buffer
+	p := NewPrinter(&buf, Config{JSON: true})
+	res := FileResult{Path: string([]byte{0xff})}
+	if err := p.PrintFileResult(res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"path":{"bytes":"/w=="}`) {
+		t.Fatalf("expected base64 path, got %s", buf.String())
+	}
+}
+
+type errorWriter struct {
+	err error
+}
+
+func (w errorWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestPrinterTextPropagatesWriteErrors(t *testing.T) {
+	wantErr := errors.New("write failed")
+	p := NewPrinter(errorWriter{err: wantErr}, Config{WithFilename: true})
+	res := FileResult{Path: "test.txt", Matches: []SearchMatch{{Line: "match", LineNum: 1}}}
+	if err := p.PrintFileResult(res); !errors.Is(err, wantErr) {
+		t.Fatalf("expected %v, got %v", wantErr, err)
 	}
 }

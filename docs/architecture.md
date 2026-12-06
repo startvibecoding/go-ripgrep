@@ -99,9 +99,9 @@ Two matcher implementations:
 - `FindSpans()` returns byte offsets of matches
 
 **FixedMatcher:**
-- Uses `bytes.Contains()` for matching
-- More efficient for literal string searches
-- Supports case-insensitive matching via `bytes.ToLower()`
+- Uses `bytes.Contains()` and an ASCII fast path for literal searches
+- Uses Go regexp Unicode simple folding for non-ASCII case-insensitive matching
+- Reports match offsets in the original line without lowered-byte offset remapping
 
 **BuildMatcher()** selects the appropriate matcher:
 

@@ -7,6 +7,8 @@ import (
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
+	"errors"
+	"fmt"
 	"github.com/startvibecoding/go-ripgrep/pkg/matcher"
 	"github.com/startvibecoding/go-ripgrep/pkg/printer"
 	"io"
@@ -37,6 +39,17 @@ type Searcher struct {
 
 // NewSearcher creates a Searcher configured with the given options.
 func NewSearcher(m matcher.Matcher, beforeContext, afterContext, maxCount int, invertMatch bool) *Searcher {
+	// Keep the low-level API panic-free even when called directly. The CLI and
+	// SDK reject negative values before constructing a Searcher.
+	if beforeContext < 0 {
+		beforeContext = 0
+	}
+	if afterContext < 0 {
+		afterContext = 0
+	}
+	if maxCount < 0 {
+		maxCount = 0
+	}
 	return &Searcher{
 		m:             m,
 		beforeContext: beforeContext,
@@ -59,9 +72,22 @@ func (s *Searcher) SetContext(ctx context.Context) {
 	s.ctx = ctx
 }
 
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.r.Read(p)
+	r.n += int64(n)
+	return n, err
+}
+
 type bufferedLine struct {
-	num  int
-	text string
+	num    int
+	text   string
+	ending string
+	offset int
 }
 
 // SearchReader searches from an io.Reader (like os.File or standard input).
@@ -71,7 +97,8 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 	}
 
 	// Read a small prefix to detect if it's binary
-	br := bufio.NewReader(r)
+	cr := &countingReader{r: r}
+	br := bufio.NewReader(cr)
 	prefix, err := br.Peek(1024)
 	if err != nil && err != io.EOF {
 		return nil, err
@@ -88,20 +115,28 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 	var matches []printer.SearchMatch
 	var lineCount int
 	var matchCount int
+	var matchOccurrences int
 
 	// Context tracking
 	beforeBuf := make([]bufferedLine, 0, s.beforeContext)
 	afterCount := 0
 	lastPrintedLineNum := 0
+	stopAfterContext := false
 
-	// Custom reader to avoid string allocations for every line
+	// Custom reader to avoid string allocations for every line.
 	var lineBuf []byte
+	var lineBytesRead int
+	lineOffset := 0
 	for {
 		if err := s.checkCancelled(); err != nil {
 			return nil, err
 		}
+		if stopAfterContext && afterCount == 0 {
+			break
+		}
 
 		chunk, err := br.ReadSlice('\n')
+		lineBytesRead += len(chunk)
 		if len(chunk) > 0 {
 			if len(lineBuf)+len(chunk) > maxLineLength {
 				remaining := maxLineLength - len(lineBuf)
@@ -109,17 +144,21 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 					lineBuf = append(lineBuf, chunk[:remaining]...)
 				}
 				for err == bufio.ErrBufferFull {
-					_, err = br.ReadSlice('\n')
+					discarded, readErr := br.ReadSlice('\n')
+					lineBytesRead += len(discarded)
+					err = readErr
 				}
 				lineCount++
-				s.processLine(path, lineBuf, lineCount, &matches, &matchCount, &beforeBuf, &afterCount, &lastPrintedLineNum)
+				s.processLine(path, lineBuf, lineCount, lineOffset, &matches, &matchCount, &matchOccurrences, &beforeBuf, &afterCount, &lastPrintedLineNum, stopAfterContext)
+				lineOffset += lineBytesRead
+				lineBytesRead = 0
 				lineBuf = lineBuf[:0]
 				if err == io.EOF {
 					break
 				}
 				if err == nil {
-					if s.maxCount > 0 && matchCount >= s.maxCount {
-						break
+					if !stopAfterContext && s.maxCount > 0 && matchCount >= s.maxCount {
+						stopAfterContext = true
 					}
 					continue
 				}
@@ -135,7 +174,7 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 			if err == io.EOF {
 				if len(lineBuf) > 0 {
 					lineCount++
-					s.processLine(path, lineBuf, lineCount, &matches, &matchCount, &beforeBuf, &afterCount, &lastPrintedLineNum)
+					s.processLine(path, lineBuf, lineCount, lineOffset, &matches, &matchCount, &matchOccurrences, &beforeBuf, &afterCount, &lastPrintedLineNum, stopAfterContext)
 				}
 				break
 			}
@@ -143,11 +182,13 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 		}
 
 		lineCount++
-		s.processLine(path, lineBuf, lineCount, &matches, &matchCount, &beforeBuf, &afterCount, &lastPrintedLineNum)
+		s.processLine(path, lineBuf, lineCount, lineOffset, &matches, &matchCount, &matchOccurrences, &beforeBuf, &afterCount, &lastPrintedLineNum, stopAfterContext)
+		lineOffset += lineBytesRead
+		lineBytesRead = 0
 		lineBuf = lineBuf[:0] // reuse buffer
 
-		if s.maxCount > 0 && matchCount >= s.maxCount {
-			break
+		if !stopAfterContext && s.maxCount > 0 && matchCount >= s.maxCount {
+			stopAfterContext = true
 		}
 	}
 
@@ -155,8 +196,10 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 		Path:    path,
 		Matches: matches,
 		Stats: printer.FileStats{
-			SearchedLines: lineCount,
-			Matches:       matchCount,
+			SearchedLines:    lineCount,
+			Matches:          matchCount,
+			MatchOccurrences: matchOccurrences,
+			BytesSearched:    cr.n,
 		},
 	}, nil
 }
@@ -208,25 +251,33 @@ func (s *Searcher) SearchFile(path string) ([]*printer.FileResult, error) {
 			defer zr.Close()
 
 			var results []*printer.FileResult
+			var errs []error
 			for _, file := range zr.File {
 				if err := s.checkCancelled(); err != nil {
-					return nil, err
+					return results, err
 				}
 				if file.FileInfo().IsDir() {
 					continue
 				}
+				innerPath := path + "//" + file.Name
 				rc, err := file.Open()
 				if err != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", innerPath, err))
 					continue
 				}
-				innerPath := path + "//" + file.Name
-				res, err := s.SearchReader(rc, innerPath)
-				rc.Close()
-				if err == nil && res != nil {
+				res, searchErr := s.SearchReader(rc, innerPath)
+				closeErr := rc.Close()
+				if searchErr == nil && res != nil {
 					results = append(results, res)
 				}
+				if searchErr != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", innerPath, searchErr))
+				}
+				if closeErr != nil {
+					errs = append(errs, fmt.Errorf("%s: %w", innerPath, closeErr))
+				}
 			}
-			return results, nil
+			return results, errors.Join(errs...)
 		}
 	}
 
@@ -246,21 +297,37 @@ func (s *Searcher) processLine(
 	path string,
 	lineBytes []byte,
 	lineNum int,
+	lineOffset int,
 	matches *[]printer.SearchMatch,
 	matchCount *int,
+	matchOccurrences *int,
 	beforeBuf *[]bufferedLine,
 	afterCount *int,
 	lastPrintedLineNum *int,
+	forceContext bool,
 ) {
-	// Strip trailing newline characters for matching and storage
-	trimmedLineBytes := bytes.TrimRight(lineBytes, "\r\n")
+	// Keep the exact line ending for JSON output while matching and text
+	// rendering continue to use the line without its terminator.
+	lineEnding := ""
+	if len(lineBytes) > 0 && lineBytes[len(lineBytes)-1] == '\n' {
+		lineEnding = "\n"
+		if len(lineBytes) > 1 && lineBytes[len(lineBytes)-2] == '\r' {
+			lineEnding = "\r\n"
+		}
+	}
+	trimmedLineBytes := lineBytes
+	if lineEnding != "" {
+		trimmedLineBytes = lineBytes[:len(lineBytes)-len(lineEnding)]
+	}
 	lineStr := string(trimmedLineBytes)
 
-	hasMatch := s.m.Match(trimmedLineBytes)
-	isReportedMatch := hasMatch
-
-	if s.invertMatch {
-		isReportedMatch = !hasMatch
+	isReportedMatch := false
+	if !forceContext {
+		hasMatch := s.m.Match(trimmedLineBytes)
+		isReportedMatch = hasMatch
+		if s.invertMatch {
+			isReportedMatch = !hasMatch
+		}
 	}
 
 	if isReportedMatch {
@@ -271,9 +338,11 @@ func (s *Searcher) processLine(
 			for _, bl := range *beforeBuf {
 				if bl.num > *lastPrintedLineNum {
 					*matches = append(*matches, printer.SearchMatch{
-						Line:      bl.text,
-						LineNum:   bl.num,
-						IsContext: true,
+						Line:       bl.text,
+						LineNum:    bl.num,
+						IsContext:  true,
+						LineEnding: bl.ending,
+						Offset:     bl.offset,
 					})
 					*lastPrintedLineNum = bl.num
 				}
@@ -306,6 +375,7 @@ func (s *Searcher) processLine(
 					}
 				}
 			}
+			*matchOccurrences += len(subs)
 		}
 
 		// 3. Print match line
@@ -315,6 +385,8 @@ func (s *Searcher) processLine(
 				LineNum:    lineNum,
 				IsContext:  false,
 				Submatches: subs,
+				LineEnding: lineEnding,
+				Offset:     lineOffset,
 			})
 			*lastPrintedLineNum = lineNum
 		}
@@ -328,9 +400,11 @@ func (s *Searcher) processLine(
 			// This line serves as after-context
 			if lineNum > *lastPrintedLineNum {
 				*matches = append(*matches, printer.SearchMatch{
-					Line:      lineStr,
-					LineNum:   lineNum,
-					IsContext: true,
+					Line:       lineStr,
+					LineNum:    lineNum,
+					IsContext:  true,
+					LineEnding: lineEnding,
+					Offset:     lineOffset,
 				})
 				*lastPrintedLineNum = lineNum
 			}
@@ -338,8 +412,10 @@ func (s *Searcher) processLine(
 		} else if s.beforeContext > 0 {
 			// Save in before context buffer
 			*beforeBuf = append(*beforeBuf, bufferedLine{
-				num:  lineNum,
-				text: lineStr,
+				num:    lineNum,
+				text:   lineStr,
+				ending: lineEnding,
+				offset: lineOffset,
 			})
 			if len(*beforeBuf) > s.beforeContext {
 				*beforeBuf = (*beforeBuf)[1:]

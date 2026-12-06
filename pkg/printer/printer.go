@@ -1,12 +1,14 @@
 package printer
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Submatch represents a matched portion of a line.
@@ -22,12 +24,19 @@ type SearchMatch struct {
 	LineNum    int        `json:"line_number"`
 	IsContext  bool       `json:"is_context"`
 	Submatches []Submatch `json:"submatches"`
+
+	// LineEnding and Offset preserve information needed by ripgrep's JSON
+	// format without changing the line-oriented text output.
+	LineEnding string `json:"-"`
+	Offset     int    `json:"-"`
 }
 
 // FileStats holds stats for a searched file.
 type FileStats struct {
-	SearchedLines int `json:"searched_lines"`
-	Matches       int `json:"matches"`
+	SearchedLines    int   `json:"searched_lines"`
+	Matches          int   `json:"matches"`
+	MatchOccurrences int   `json:"match_occurrences"`
+	BytesSearched    int64 `json:"bytes_searched"`
 }
 
 // FileResult represents the complete search results for one file.
@@ -72,16 +81,17 @@ func (p *Printer) PrintFileResult(res FileResult) error {
 	}
 
 	if p.cfg.Count {
+		var err error
 		if p.cfg.WithFilename {
 			if p.cfg.Color {
-				fmt.Fprintf(p.w, "\x1b[35m%s\x1b[0m:%d\n", res.Path, res.Stats.Matches)
+				_, err = fmt.Fprintf(p.w, "\x1b[35m%s\x1b[0m:%d\n", res.Path, res.Stats.Matches)
 			} else {
-				fmt.Fprintf(p.w, "%s:%d\n", res.Path, res.Stats.Matches)
+				_, err = fmt.Fprintf(p.w, "%s:%d\n", res.Path, res.Stats.Matches)
 			}
 		} else {
-			fmt.Fprintf(p.w, "%d\n", res.Stats.Matches)
+			_, err = fmt.Fprintf(p.w, "%d\n", res.Stats.Matches)
 		}
-		return nil
+		return err
 	}
 
 	if p.cfg.Group {
@@ -90,29 +100,39 @@ func (p *Printer) PrintFileResult(res FileResult) error {
 		// 10:match
 		// 11-context
 		if p.cfg.WithFilename {
+			var err error
 			if p.cfg.Color {
-				fmt.Fprintf(p.w, "\x1b[35m%s\x1b[0m\n", res.Path)
+				_, err = fmt.Fprintf(p.w, "\x1b[35m%s\x1b[0m\n", res.Path)
 			} else {
-				fmt.Fprintf(p.w, "%s\n", res.Path)
+				_, err = fmt.Fprintf(p.w, "%s\n", res.Path)
+			}
+			if err != nil {
+				return err
 			}
 		}
 
 		for _, m := range res.Matches {
-			p.printLine(res.Path, m, false)
+			if err := p.printLine(res.Path, m, false); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintln(p.w) // Empty line between files
+		if _, err := fmt.Fprintln(p.w); err != nil { // Empty line between files
+			return err
+		}
 	} else {
 		// Non-grouped style:
 		// path/to/file:10:match
 		for _, m := range res.Matches {
-			p.printLine(res.Path, m, true)
+			if err := p.printLine(res.Path, m, true); err != nil {
+				return err
+			}
 		}
 	}
 
 	return nil
 }
 
-func (p *Printer) printLine(path string, m SearchMatch, printPath bool) {
+func (p *Printer) printLine(path string, m SearchMatch, printPath bool) error {
 	if p.cfg.OnlyMatching && len(m.Submatches) > 0 && !m.IsContext {
 		for _, sub := range m.Submatches {
 			var sb strings.Builder
@@ -140,9 +160,11 @@ func (p *Printer) printLine(path string, m SearchMatch, printPath bool) {
 			} else {
 				sb.WriteString(sub.Text)
 			}
-			fmt.Fprintln(p.w, sb.String())
+			if _, err := fmt.Fprintln(p.w, sb.String()); err != nil {
+				return err
+			}
 		}
-		return
+		return nil
 	}
 
 	var sb strings.Builder
@@ -203,7 +225,8 @@ func (p *Printer) printLine(path string, m SearchMatch, printPath bool) {
 
 	// Strip trailing newline if any, and print
 	lineOut := strings.TrimRight(sb.String(), "\r\n")
-	fmt.Fprintln(p.w, lineOut)
+	_, err := fmt.Fprintln(p.w, lineOut)
+	return err
 }
 
 // Ripgrep JSON types
@@ -216,15 +239,27 @@ type jsonDataText struct {
 	Text string `json:"text"`
 }
 
+func (t jsonDataText) MarshalJSON() ([]byte, error) {
+	if utf8.ValidString(t.Text) {
+		return json.Marshal(struct {
+			Text string `json:"text"`
+		}{Text: t.Text})
+	}
+	return json.Marshal(struct {
+		Bytes string `json:"bytes"`
+	}{Bytes: base64.StdEncoding.EncodeToString([]byte(t.Text))})
+}
+
 type jsonBeginData struct {
 	Path jsonDataText `json:"path"`
 }
 
 type jsonMatchData struct {
-	Path       jsonDataText   `json:"path"`
-	Lines      jsonDataText   `json:"lines"`
-	LineNumber int            `json:"line_number"`
-	Submatches []jsonSubmatch `json:"submatches"`
+	Path           jsonDataText   `json:"path"`
+	Lines          jsonDataText   `json:"lines"`
+	LineNumber     int            `json:"line_number"`
+	AbsoluteOffset int            `json:"absolute_offset"`
+	Submatches     []jsonSubmatch `json:"submatches"`
 }
 
 type jsonSubmatch struct {
@@ -233,15 +268,34 @@ type jsonSubmatch struct {
 	End   int          `json:"end"`
 }
 
+type jsonElapsed struct {
+	Secs  int64  `json:"secs"`
+	Nanos int64  `json:"nanos"`
+	Human string `json:"human"`
+}
+
+func makeJSONElapsed(elapsed time.Duration) jsonElapsed {
+	return jsonElapsed{
+		Secs:  int64(elapsed / time.Second),
+		Nanos: int64(elapsed % time.Second),
+		Human: fmt.Sprintf("%.6fs", elapsed.Seconds()),
+	}
+}
+
 type jsonEndStats struct {
-	SearchedLines int `json:"searched_lines"`
-	Matches       int `json:"matches"`
+	Elapsed           jsonElapsed `json:"elapsed"`
+	Searches          int         `json:"searches"`
+	SearchesWithMatch int         `json:"searches_with_match"`
+	BytesSearched     int64       `json:"bytes_searched"`
+	BytesPrinted      int64       `json:"bytes_printed"`
+	MatchedLines      int         `json:"matched_lines"`
+	Matches           int         `json:"matches"`
 }
 
 type jsonEndData struct {
-	Path   jsonDataText `json:"path"`
-	Binary bool         `json:"binary"`
-	Stats  jsonEndStats `json:"stats"`
+	Path         jsonDataText `json:"path"`
+	BinaryOffset *int         `json:"binary_offset"`
+	Stats        jsonEndStats `json:"stats"`
 }
 
 func (p *Printer) printJSON(res FileResult) error {
@@ -260,14 +314,16 @@ func (p *Printer) printJSON(res FileResult) error {
 
 	// 2. Emit "match" or "context" messages
 	for _, m := range res.Matches {
+		lineText := m.Line + m.LineEnding
 		if m.IsContext {
 			contextMsg := jsonMessage{
 				Type: "context",
 				Data: jsonMatchData{
-					Path:       jsonDataText{Text: res.Path},
-					Lines:      jsonDataText{Text: m.Line},
-					LineNumber: m.LineNum,
-					Submatches: []jsonSubmatch{},
+					Path:           jsonDataText{Text: res.Path},
+					Lines:          jsonDataText{Text: lineText},
+					LineNumber:     m.LineNum,
+					AbsoluteOffset: m.Offset,
+					Submatches:     []jsonSubmatch{},
 				},
 			}
 			if err := enc.Encode(contextMsg); err != nil {
@@ -286,10 +342,11 @@ func (p *Printer) printJSON(res FileResult) error {
 			matchMsg := jsonMessage{
 				Type: "match",
 				Data: jsonMatchData{
-					Path:       jsonDataText{Text: res.Path},
-					Lines:      jsonDataText{Text: m.Line},
-					LineNumber: m.LineNum,
-					Submatches: submatches,
+					Path:           jsonDataText{Text: res.Path},
+					Lines:          jsonDataText{Text: lineText},
+					LineNumber:     m.LineNum,
+					AbsoluteOffset: m.Offset,
+					Submatches:     submatches,
 				},
 			}
 			if err := enc.Encode(matchMsg); err != nil {
@@ -299,14 +356,29 @@ func (p *Printer) printJSON(res FileResult) error {
 	}
 
 	// 3. Emit "end" message
+	matchOccurrences := res.Stats.MatchOccurrences
+	if matchOccurrences == 0 && res.Stats.Matches > 0 {
+		// Preserve useful output for FileResults constructed by SDK callers
+		// that predate MatchOccurrences.
+		matchOccurrences = res.Stats.Matches
+	}
+	searchesWithMatch := 0
+	if res.Stats.Matches > 0 {
+		searchesWithMatch = 1
+	}
 	end := jsonMessage{
 		Type: "end",
 		Data: jsonEndData{
-			Path:   jsonDataText{Text: res.Path},
-			Binary: false,
+			Path:         jsonDataText{Text: res.Path},
+			BinaryOffset: nil,
 			Stats: jsonEndStats{
-				SearchedLines: res.Stats.SearchedLines,
-				Matches:       res.Stats.Matches,
+				Elapsed:           makeJSONElapsed(res.Elapsed),
+				Searches:          1,
+				SearchesWithMatch: searchesWithMatch,
+				BytesSearched:     res.Stats.BytesSearched,
+				BytesPrinted:      0,
+				MatchedLines:      res.Stats.Matches,
+				Matches:           matchOccurrences,
 			},
 		},
 	}
@@ -315,37 +387,38 @@ func (p *Printer) printJSON(res FileResult) error {
 
 // PrintSummary prints overall execution summary in JSON or CLI format if required.
 func (p *Printer) PrintSummary(totalFiles, totalMatches, totalLines int, elapsed time.Duration) error {
-	if p.cfg.JSON {
-		enc := json.NewEncoder(p.w)
-		type jsonSummaryStats struct {
-			Elapsed       interface{} `json:"elapsed"`
-			SearchedLines int         `json:"searched_lines"`
-			Matches       int         `json:"matches"`
-		}
-		type jsonSummaryData struct {
-			Stats jsonSummaryStats `json:"stats"`
-		}
-		type elapsedData struct {
-			Secs  int64 `json:"secs"`
-			Nanos int64 `json:"nanos"`
-		}
+	// Retain the original API. New callers that track exact statistics should
+	// use PrintSummaryStats.
+	_ = totalLines
+	return p.PrintSummaryStats(totalFiles, totalMatches, totalMatches, 0, elapsed)
+}
 
-		summary := jsonMessage{
-			Type: "summary",
-			Data: jsonSummaryData{
-				Stats: jsonSummaryStats{
-					Elapsed: elapsedData{
-						Secs:  int64(elapsed.Seconds()),
-						Nanos: int64(elapsed.Nanoseconds() % 1e9),
-					},
-					SearchedLines: totalLines,
-					Matches:       totalMatches,
-				},
-			},
-		}
-		return enc.Encode(summary)
+// PrintSummaryStats prints a summary with separate matched-line and match
+// occurrence counts, as required by ripgrep's JSON schema.
+func (p *Printer) PrintSummaryStats(totalFiles, matchedLines, matchOccurrences int, bytesSearched int64, elapsed time.Duration) error {
+	if !p.cfg.JSON {
+		return nil
 	}
-	return nil
+	type jsonSummaryData struct {
+		ElapsedTotal jsonElapsed  `json:"elapsed_total"`
+		Stats        jsonEndStats `json:"stats"`
+	}
+	summary := jsonMessage{
+		Type: "summary",
+		Data: jsonSummaryData{
+			ElapsedTotal: makeJSONElapsed(elapsed),
+			Stats: jsonEndStats{
+				Elapsed:           makeJSONElapsed(elapsed),
+				Searches:          totalFiles,
+				SearchesWithMatch: totalFiles,
+				BytesSearched:     bytesSearched,
+				BytesPrinted:      0,
+				MatchedLines:      matchedLines,
+				Matches:           matchOccurrences,
+			},
+		},
+	}
+	return json.NewEncoder(p.w).Encode(summary)
 }
 
 // IsTerminal returns true if fd is a terminal.

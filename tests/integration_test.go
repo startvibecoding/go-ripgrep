@@ -17,7 +17,7 @@ func TestIntegrationCLI(t *testing.T) {
 	}
 
 	// Make sure the binary is built
-	buildCmd := exec.Command("go", "build", "-o", binaryPath, "../cmd/rg")
+	buildCmd := exec.Command("go", "build", "-mod=vendor", "-o", binaryPath, "../cmd/rg")
 	if err := buildCmd.Run(); err != nil {
 		t.Fatalf("failed to build binary: %v", err)
 	}

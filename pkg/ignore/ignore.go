@@ -3,11 +3,13 @@ package ignore
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"github.com/startvibecoding/go-ripgrep/pkg/globset"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // IgnoreLevel represents the compiled ignore patterns for a single directory.
@@ -37,14 +39,25 @@ func NewIgnoreStack(noIgnore, hidden bool, maxDepth int) *IgnoreStack {
 }
 
 // LoadBaseRules searches for global ignore files and climbs parent directories of startPath
-// to pre-populate the ignore stack. It climbs at most 64 levels to avoid unbounded traversal.
+// to pre-populate the ignore stack.
 func (s *IgnoreStack) LoadBaseRules(startPath string) {
+	s.LoadBaseRulesContext(context.Background(), startPath)
+}
+
+// LoadBaseRulesContext is LoadBaseRules with cancellation for external Git
+// configuration lookups.
+func (s *IgnoreStack) LoadBaseRulesContext(ctx context.Context, startPath string) {
 	if s.NoIgnore {
 		return
 	}
+	select {
+	case <-ctx.Done():
+		return
+	default:
+	}
 
 	// 1. Load global gitignore if available (as the lowest level / Level 0)
-	globalPath := getGlobalGitIgnorePath()
+	globalPath := getGlobalGitIgnorePath(ctx)
 	if globalPath != "" {
 		if patterns, err := parseIgnoreFile(globalPath); err == nil {
 			if gs, err := globset.NewGlobSet(patterns); err == nil {
@@ -113,9 +126,12 @@ func (s *IgnoreStack) LoadBaseRules(startPath string) {
 	}
 }
 
-func getGlobalGitIgnorePath() string {
+func getGlobalGitIgnorePath(ctx context.Context) string {
 	// Check if git config --global core.excludesfile is set
-	cmd := exec.Command("git", "config", "--global", "core.excludesfile")
+	cmd := exec.CommandContext(ctx, "git", "config", "--global", "core.excludesfile")
+	// A canceled shell can leave descendants holding the stdout pipe open.
+	// Bound that wait as well as the process lifetime.
+	cmd.WaitDelay = 100 * time.Millisecond
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err == nil {

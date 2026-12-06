@@ -111,3 +111,40 @@ func BenchmarkFixedMatcherCaseInsensitive(b *testing.B) {
 		}
 	})
 }
+
+func TestFixedMatcherUnicodeCaseInsensitivePreservesOffsets(t *testing.T) {
+	// Go's Unicode simple folding does not equate U+0130 with ASCII i. More
+	// importantly, this must not manufacture out-of-bounds byte spans when the
+	// upper- and lower-case representations have different UTF-8 lengths.
+	m := NewFixedMatcher("İ", true)
+	if m.Match([]byte("i")) {
+		t.Fatal("U+0130 must not match ASCII i")
+	}
+	if spans := m.FindSpans([]byte("i")); len(spans) != 0 {
+		t.Fatalf("expected no spans, got %v", spans)
+	}
+
+	kelvin := NewFixedMatcher("k", true)
+	line := []byte("K")
+	if !kelvin.Match(line) {
+		t.Fatal("expected Kelvin sign to match k case-insensitively")
+	}
+	if got, want := kelvin.FindSpans(line), [][2]int{{0, 3}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected spans %v, got %v", want, got)
+	}
+}
+
+func TestWordRegexpGroupsAlternation(t *testing.T) {
+	m, err := BuildMatcher("cat|dog", false, false, true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, line := range []string{"category", "hotdog"} {
+		if m.Match([]byte(line)) {
+			t.Errorf("expected no whole-word match in %q", line)
+		}
+	}
+	if !m.Match([]byte("cat dog")) {
+		t.Fatal("expected whole-word matches")
+	}
+}

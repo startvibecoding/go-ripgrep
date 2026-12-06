@@ -1,9 +1,12 @@
 package ignore
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 )
 
 func TestIgnoreStack(t *testing.T) {
@@ -117,5 +120,25 @@ func TestIgnoreStackParentClimbing(t *testing.T) {
 	specialTmp := filepath.Join(childDir, "special.tmp")
 	if stack.IsIgnored(specialTmp, false) {
 		t.Errorf("expected %s NOT to be ignored due to child's .ignore negation", specialTmp)
+	}
+}
+
+func TestGlobalGitIgnoreLookupHonorsContext(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test requires Unix")
+	}
+	binDir := t.TempDir()
+	gitPath := filepath.Join(binDir, "git")
+	if err := os.WriteFile(gitPath, []byte("#!/bin/sh\nsleep 2\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_ = getGlobalGitIgnorePath(ctx)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("git lookup ignored context cancellation: %v", elapsed)
 	}
 }

@@ -23,6 +23,12 @@ var BuiltInTypes = map[string][]string{
 	"yaml":     {"*.yaml", "*.yml"},
 }
 
+// IsKnownType reports whether typeName is a built-in file type.
+func IsKnownType(typeName string) bool {
+	_, ok := BuiltInTypes[strings.ToLower(typeName)]
+	return ok
+}
+
 // MatchType checks if a filename matches any glob pattern associated with a type.
 func MatchType(filename string, typeName string) bool {
 	globs, ok := BuiltInTypes[strings.ToLower(typeName)]

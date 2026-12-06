@@ -77,6 +77,8 @@ type FixedMatcher struct {
 	lowerFirst   byte
 	upperFirst   byte
 	lowerPattern []byte
+	ciRE         *regexp.Regexp
+	ciErr        error
 }
 
 func isASCII(b []byte) bool {
@@ -112,6 +114,12 @@ func NewFixedMatcher(pattern string, caseInsensitive bool) *FixedMatcher {
 			}
 		}
 		fm.lowerPattern = bytes.ToLower(patBytes)
+
+		// Unicode case conversion can change byte lengths, so lowered bytes
+		// cannot be used to calculate spans in the original line. Keep a
+		// regexp fallback for non-ASCII input; it follows Go's Unicode simple
+		// folding rules and reports offsets in the original byte slice.
+		fm.ciRE, fm.ciErr = regexp.Compile(`(?i)` + regexp.QuoteMeta(pattern))
 	}
 	return fm
 }
@@ -165,8 +173,11 @@ func (m *FixedMatcher) Match(line []byte) bool {
 		return false
 	}
 
-	// Fallback to standard Unicode case conversion if non-ASCII detected
-	return bytes.Contains(bytes.ToLower(line), m.lowerPattern)
+	// Fallback to Unicode-aware matching while preserving original offsets.
+	if m.ciRE != nil {
+		return m.ciRE.Match(line)
+	}
+	return false
 }
 
 func (m *FixedMatcher) FindSpans(line []byte) [][2]int {
@@ -217,18 +228,13 @@ func (m *FixedMatcher) FindSpans(line []byte) [][2]int {
 		return spans
 	}
 
-	// Fallback to standard Unicode case conversion
-	lowerLine := bytes.ToLower(line)
-	start := 0
-	for {
-		idx := bytes.Index(lowerLine[start:], m.lowerPattern)
-		if idx == -1 {
-			break
-		}
-		absStart := start + idx
-		absEnd := absStart + len(m.pattern)
-		spans = append(spans, [2]int{absStart, absEnd})
-		start = absEnd
+	// Fallback to Unicode-aware matching while preserving original offsets.
+	if m.ciRE == nil {
+		return nil
+	}
+	indices := m.ciRE.FindAllIndex(line, -1)
+	for _, index := range indices {
+		spans = append(spans, [2]int{index[0], index[1]})
 	}
 	return spans
 }
@@ -262,7 +268,11 @@ func (m *FixedMatcher) Replace(line []byte, replacement []byte) ([]byte, [][2]in
 // BuildMatcher builds a matcher according to flags.
 func BuildMatcher(pattern string, isFixed, caseInsensitive, wordRegexp bool) (Matcher, error) {
 	if isFixed && !wordRegexp {
-		return NewFixedMatcher(pattern, caseInsensitive), nil
+		fm := NewFixedMatcher(pattern, caseInsensitive)
+		if fm.ciErr != nil {
+			return nil, fm.ciErr
+		}
+		return fm, nil
 	}
 
 	pat := pattern
@@ -270,9 +280,9 @@ func BuildMatcher(pattern string, isFixed, caseInsensitive, wordRegexp bool) (Ma
 		pat = regexp.QuoteMeta(pat)
 	}
 	if wordRegexp {
-		// Wrap word boundaries. In Go regexp, \b is supported.
-		// Note that \b works on word characters (letters, digits, underscore).
-		pat = `\b` + pat + `\b`
+		// Group the pattern before adding boundaries so alternations such as
+		// "cat|dog" become \b(?:cat|dog)\b rather than \bcat|dog\b.
+		pat = `\b(?:` + pat + `)\b`
 	}
 	if caseInsensitive {
 		pat = `(?i)` + pat

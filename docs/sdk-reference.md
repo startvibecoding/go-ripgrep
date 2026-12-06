@@ -43,6 +43,7 @@ type Options struct {
     Hidden         bool     // If true, search hidden files and directories
     FollowSymlinks bool     // If true, follow symbolic links
     MaxDepth       int      // Maximum directory depth (0 = unlimited)
+    MaxDepthSet    bool     // If true, an explicit MaxDepth of 0 disables recursion
     Globs          []string // Glob patterns for filtering files (negated with !)
     Types          []string // Patterns for -t/--type
     TypesNot       []string // Patterns for -T/--type-not
@@ -55,7 +56,7 @@ type Options struct {
     // Context settings
     BeforeContext int        // Lines to show before each match
     AfterContext  int        // Lines to show after each match
-    MaxCount      int        // Maximum matches per file (0 = unlimited)
+    MaxCount      int        // Maximum matching lines per file (0 = unlimited)
 
     // Execution settings
     Threads int              // Number of worker threads (0 = NumCPU)
@@ -85,6 +86,8 @@ type SearchMatch struct {
     LineNum    int        `json:"line_number"` // 1-based line number
     IsContext  bool       `json:"is_context"`  // true if this is a context line
     Submatches []Submatch `json:"submatches"`  // Matched portions
+    LineEnding string     `json:"-"`             // Original line terminator for JSON output
+    Offset     int        `json:"-"`             // Byte offset of the line in the file
 }
 ```
 
@@ -106,8 +109,10 @@ The `FileStats` struct contains statistics for a searched file.
 
 ```go
 type FileStats struct {
-    SearchedLines int `json:"searched_lines"` // Total lines read
-    Matches       int `json:"matches"`        // Number of matching lines
+    SearchedLines    int   `json:"searched_lines"`
+    Matches          int   `json:"matches"`           // Number of matching lines
+    MatchOccurrences int   `json:"match_occurrences"` // Number of individual matches
+    BytesSearched    int64 `json:"bytes_searched"`
 }
 ```
 
@@ -120,7 +125,7 @@ func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.F
 func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan printer.FileResult, <-chan goriggrep.SearchError, error)
 ```
 
-Recursively searches the given paths for the pattern specified in `Options`. Returns a channel that streams `FileResult` values as files are searched.
+Recursively searches the given paths for the pattern specified in `Options`. Returns a channel that streams `FileResult` values for files with matches. Results have no deterministic order unless `SortBy` is set. Sorting buffers discovered paths and may buffer completed results while earlier files finish.
 
 **Parameters:**
 - `ctx` — Context for cancellation. Cancel the context to stop the search early.
@@ -131,7 +136,9 @@ Recursively searches the given paths for the pattern specified in `Options`. Ret
 - A read-only channel of `FileResult`. The channel is closed when all files have been searched.
 - An error if the pattern is invalid or glob compilation fails. Runtime file errors are discarded by `Search` for backward compatibility.
 
-`SearchWithErrors` additionally returns a channel of `SearchError` values for runtime traversal and file-reading failures. The error channel closes after the results channel; callers should drain it.
+`SearchWithErrors` additionally returns a channel of `SearchError` values for runtime traversal, file-reading, and archive-entry failures. The error channel closes after the results channel. Results and errors may be drained concurrently or sequentially; delayed error consumption is queued to avoid deadlocking the search. Always drain the error channel or cancel the context so its forwarding goroutine can exit. Cancellation may discard queued runtime errors.
+
+`SearchError` implements `error` and `Unwrap`, so it can be used with `errors.Is` and `errors.As`. ZIP searches can return both successful entry results and errors for other entries.
 
 **Example:**
 
@@ -268,13 +275,14 @@ func (p *Printer) PrintFileResult(res FileResult) error
 
 Formats and writes a `FileResult` to the output writer.
 
-### PrintSummary
+### PrintSummary and PrintSummaryStats
 
 ```go
 func (p *Printer) PrintSummary(totalFiles, totalMatches, totalLines int, elapsed time.Duration) error
+func (p *Printer) PrintSummaryStats(totalFiles, matchedLines, matchOccurrences int, bytesSearched int64, elapsed time.Duration) error
 ```
 
-Prints a summary of the search results (used with JSON output).
+Prints a summary of the search results (used with JSON output). `PrintSummaryStats` distinguishes matched lines from individual match occurrences; prefer it for ripgrep-compatible JSON.
 
 ### IsTerminal
 

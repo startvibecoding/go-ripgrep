@@ -109,7 +109,7 @@ func RunRgTest(t *testing.T, f func(dir *Dir, cmd *TestCommand)) {
 	}
 
 	// Make sure the binary is built (or rebuild if needed)
-	buildCmd := exec.Command("go", "build", "-o", binaryPath, "../cmd/rg")
+	buildCmd := exec.Command("go", "build", "-mod=vendor", "-o", binaryPath, "../cmd/rg")
 	if err := buildCmd.Run(); err != nil {
 		t.Fatalf("failed to build binary: %v", err)
 	}

@@ -210,3 +210,56 @@ func TestParseArgsAllowsEmptyShortReplace(t *testing.T) {
 		t.Fatalf("expected an empty replacement, got %q", got.Replace)
 	}
 }
+
+func TestParseArgsAllowsEmptyPatternAndDoubleDash(t *testing.T) {
+	empty, err := parseArgs([]string{""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !empty.PatternSet || empty.Pattern != "" {
+		t.Fatalf("expected an explicitly empty pattern, got %+v", empty)
+	}
+
+	dashed, err := parseArgs([]string{"--", "-x", "-file"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dashed.Pattern != "-x" || !reflect.DeepEqual(dashed.Paths, []string{"-file"}) {
+		t.Fatalf("unexpected double-dash parsing: %+v", dashed)
+	}
+}
+
+func TestValidateCliArgs(t *testing.T) {
+	base := func() *CliArgs { return &CliArgs{Color: "auto"} }
+	tests := []struct {
+		name   string
+		mutate func(*CliArgs)
+	}{
+		{"negative before context", func(c *CliArgs) { c.BeforeContext = -1 }},
+		{"negative after context", func(c *CliArgs) { c.AfterContext = -1 }},
+		{"negative max count", func(c *CliArgs) { c.MaxCount = -1 }},
+		{"negative max depth", func(c *CliArgs) { c.MaxDepth = -1 }},
+		{"invalid color", func(c *CliArgs) { c.Color = "bogus" }},
+		{"invalid sort", func(c *CliArgs) { c.SortBy = "bogus" }},
+		{"unknown type", func(c *CliArgs) { c.Types = []string{"bogus"} }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := base()
+			tc.mutate(cli)
+			if err := validateCliArgs(cli); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+}
+
+func TestParseArgsRecordsExplicitMaxDepth(t *testing.T) {
+	cli, err := parseArgs([]string{"--max-depth", "0", "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cli.MaxDepthSet || cli.MaxDepth != 0 {
+		t.Fatalf("expected explicit max-depth zero, got %+v", cli)
+	}
+}

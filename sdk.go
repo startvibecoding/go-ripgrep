@@ -2,6 +2,7 @@ package goriggrep
 
 import (
 	"context"
+	"fmt"
 	"github.com/startvibecoding/go-ripgrep/pkg/globset"
 	"github.com/startvibecoding/go-ripgrep/pkg/ignore"
 	"github.com/startvibecoding/go-ripgrep/pkg/matcher"
@@ -20,6 +21,19 @@ import (
 type SearchError struct {
 	Path string
 	Err  error
+}
+
+// Error implements error.
+func (e SearchError) Error() string {
+	if e.Err == nil {
+		return e.Path
+	}
+	return fmt.Sprintf("%s: %v", e.Path, e.Err)
+}
+
+// Unwrap exposes the underlying filesystem or decompression error.
+func (e SearchError) Unwrap() error {
+	return e.Err
 }
 
 type searchTask struct {
@@ -51,6 +65,7 @@ type Options struct {
 	Hidden         bool
 	FollowSymlinks bool
 	MaxDepth       int
+	MaxDepthSet    bool     // distinguishes an explicit --max-depth 0 from the unlimited default
 	Globs          []string // patterns for -g/--glob (negated ones exclude)
 	Types          []string // patterns for -t/--type
 	TypesNot       []string // patterns for -T/--type-not
@@ -63,7 +78,7 @@ type Options struct {
 	// Context settings
 	BeforeContext int
 	AfterContext  int
-	MaxCount      int // max matches per file
+	MaxCount      int // max matching lines per file
 
 	// Execution settings
 	Threads int // number of worker threads (0 or negative defaults to runtime.NumCPU())
@@ -82,8 +97,13 @@ func Search(ctx context.Context, paths []string, opts Options) (<-chan printer.F
 	return results, nil
 }
 
-// SearchWithErrors streams results and reports runtime errors on the second channel.
+// SearchWithErrors streams files with matches and reports runtime errors on the
+// second channel. Callers must drain the error channel or cancel the context.
 func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan printer.FileResult, <-chan SearchError, error) {
+	if err := validateOptions(opts); err != nil {
+		return nil, nil, err
+	}
+
 	// 1. Build pattern matcher
 	m, err := matcher.BuildMatcher(opts.Pattern, opts.IsFixed, opts.CaseInsensitive, opts.WordRegexp)
 	if err != nil {
@@ -110,7 +130,8 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 	outChan := make(chan printer.FileResult, threads*2)
 	filesChan := make(chan searchTask, threads*4)
 	resultChan := make(chan searchTaskResult, threads*2)
-	errorChan := make(chan SearchError, threads*2)
+	rawErrorChan := make(chan SearchError)
+	errorChan := forwardErrors(ctx, rawErrorChan)
 	discoveredChan := make(chan string, threads*4)
 	walkDone := make(chan struct{})
 
@@ -138,12 +159,10 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 					}
 					started := time.Now()
 					results, err := s.SearchFile(task.path)
-					if err == nil {
-						elapsed := time.Since(started)
-						for _, result := range results {
-							if result != nil {
-								result.Elapsed = elapsed
-							}
+					elapsed := time.Since(started)
+					for _, result := range results {
+						if result != nil {
+							result.Elapsed = elapsed
 						}
 					}
 					select {
@@ -157,18 +176,19 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 	}
 	go func() { wg.Wait(); close(resultChan) }()
 	go func() {
+		defer close(rawErrorChan)
 		defer close(outChan)
-		defer close(errorChan)
 		pending := make(map[int]searchTaskResult)
 		next := 0
 		emit := func(item searchTaskResult) {
 			if item.err != nil {
 				select {
 				case <-ctx.Done():
-				case errorChan <- SearchError{Path: item.path, Err: item.err}:
+				case rawErrorChan <- SearchError{Path: item.path, Err: item.err}:
 				}
-				return
 			}
+			// Archive searches can return both successful entries and an error
+			// for a corrupt or unsupported entry. Preserve those partial results.
 			for _, result := range item.results {
 				if result == nil || len(result.Matches) == 0 {
 					continue
@@ -214,7 +234,7 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 				select {
 				case <-ctx.Done():
 					return
-				case errorChan <- SearchError{Path: path, Err: err}:
+				case rawErrorChan <- SearchError{Path: path, Err: err}:
 				}
 				continue
 			}
@@ -222,27 +242,21 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 			isSymlink := (info.Mode() & os.ModeSymlink) == os.ModeSymlink
 			isDir := info.IsDir()
 
-			if isSymlink && opts.FollowSymlinks {
+			if isSymlink {
+				// Explicit symlinks are followed even without --follow. Keep the
+				// original path for output and filtering; only use the target to
+				// determine whether the path is a directory.
 				resolved, err := filepath.EvalSymlinks(path)
 				if err == nil {
-					stat, err := os.Stat(resolved)
-					if err == nil {
+					if stat, err := os.Stat(resolved); err == nil {
 						isDir = stat.IsDir()
-						path = resolved
 					}
 				}
 			}
 
-			// If explicitly passed file, we bypass the walk ignore stack but still respect global -g glob filters
+			// Explicit files bypass ignore, type, and glob filters, matching
+			// ripgrep's treatment of files named directly on the command line.
 			if !isDir {
-				if ignore.ShouldIgnoreByType(filepath.Base(path), opts.Types, opts.TypesNot) {
-					continue
-				}
-				if globSet != nil {
-					if globSet.MatchGlobFilter(path) {
-						continue
-					}
-				}
 				select {
 				case <-ctx.Done():
 					return
@@ -251,10 +265,16 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 				continue
 			}
 
+			// An explicitly requested depth of zero does not descend into a
+			// directory. The SDK's historical default remains 0 = unlimited.
+			if opts.MaxDepthSet && opts.MaxDepth == 0 {
+				continue
+			}
+
 			// Walk directory
 			stack := ignore.NewIgnoreStack(opts.NoIgnore, opts.Hidden, opts.MaxDepth)
-			stack.LoadBaseRules(path)
-			walkDir(ctx, path, stack, 1, opts.MaxDepth, opts.FollowSymlinks, globSet, discoveredChan, opts.Types, opts.TypesNot, opts.SortBy, opts.SortReverse, make(map[string]struct{}), errorChan)
+			stack.LoadBaseRulesContext(ctx, path)
+			walkDir(ctx, path, stack, 1, opts.MaxDepth, opts.FollowSymlinks, globSet, discoveredChan, opts.Types, opts.TypesNot, opts.SortBy, opts.SortReverse, make(map[string]struct{}), rawErrorChan)
 		}
 	}()
 
@@ -289,6 +309,74 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 	}()
 
 	return outChan, errorChan, nil
+}
+
+// forwardErrors decouples search producers from consumers. Without this, a
+// caller that drains results before errors can deadlock once the bounded error
+// channel fills. The queue only grows when the caller delays error consumption.
+// Callers should drain errors or cancel the context to release the forwarder.
+func forwardErrors(ctx context.Context, in <-chan SearchError) <-chan SearchError {
+	out := make(chan SearchError)
+	go func() {
+		defer close(out)
+		var queue []SearchError
+		for in != nil || len(queue) > 0 {
+			var outChan chan SearchError
+			var next SearchError
+			if len(queue) > 0 {
+				outChan = out
+				next = queue[0]
+			}
+			select {
+			case <-ctx.Done():
+				for i := range queue {
+					queue[i] = SearchError{}
+				}
+				return
+			case err, ok := <-in:
+				if !ok {
+					in = nil
+					continue
+				}
+				queue = append(queue, err)
+			case outChan <- next:
+				queue[0] = SearchError{}
+				queue = queue[1:]
+			}
+		}
+	}()
+	return out
+}
+
+func validateOptions(opts Options) error {
+	if opts.BeforeContext < 0 {
+		return fmt.Errorf("before-context must be non-negative")
+	}
+	if opts.AfterContext < 0 {
+		return fmt.Errorf("after-context must be non-negative")
+	}
+	if opts.MaxCount < 0 {
+		return fmt.Errorf("max-count must be non-negative")
+	}
+	if opts.MaxDepth < 0 {
+		return fmt.Errorf("max-depth must be non-negative")
+	}
+	switch opts.SortBy {
+	case "", "none", "path", "modified", "size":
+	default:
+		return fmt.Errorf("invalid sort option %q", opts.SortBy)
+	}
+	for _, typeName := range opts.Types {
+		if !ignore.IsKnownType(typeName) {
+			return fmt.Errorf("unrecognized file type: %s", typeName)
+		}
+	}
+	for _, typeName := range opts.TypesNot {
+		if !ignore.IsKnownType(typeName) {
+			return fmt.Errorf("unrecognized file type: %s", typeName)
+		}
+	}
+	return nil
 }
 
 func walkDir(
@@ -358,14 +446,36 @@ func walkDir(
 		isDir := entry.IsDir()
 		isSymlink := (entry.Type() & os.ModeSymlink) == os.ModeSymlink
 
-		if isSymlink && followSymlinks {
+		if isSymlink {
+			if !followSymlinks {
+				continue
+			}
 			resolved, err := filepath.EvalSymlinks(path)
-			if err == nil {
-				stat, err := os.Stat(resolved)
-				if err == nil {
-					isDir = stat.IsDir()
-					path = resolved
+			if err != nil {
+				continue
+			}
+			stat, err := os.Stat(resolved)
+			if err != nil {
+				continue
+			}
+			isDir = stat.IsDir()
+			if !isDir && !stat.Mode().IsRegular() {
+				continue
+			}
+		} else if !isDir {
+			info, err := entry.Info()
+			if err != nil {
+				select {
+				case <-ctx.Done():
+					return
+				case errorChan <- SearchError{Path: path, Err: err}:
 				}
+				continue
+			}
+			// Never send FIFOs, sockets, or devices to workers. Opening a
+			// FIFO can block forever and cannot be cancelled by context.
+			if !info.Mode().IsRegular() {
+				continue
 			}
 		}
 
@@ -378,7 +488,7 @@ func walkDir(
 		if globSet != nil {
 			shouldSkip := globSet.MatchGlobFilter(path)
 			if isDir {
-				shouldSkip = globSet.MatchGlobFilterDir(path)
+				shouldSkip = globSet.MatchGlobFilterDir(path + "/")
 			}
 			if shouldSkip {
 				continue
