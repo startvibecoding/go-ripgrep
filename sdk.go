@@ -76,9 +76,11 @@ type Options struct {
 	SortReverse bool   // reverse sorting order
 
 	// Context settings
-	BeforeContext int
-	AfterContext  int
-	MaxCount      int // max matching lines per file
+	BeforeContext    int
+	AfterContext     int
+	MaxCount         int // max matching lines per file
+	CountOnly        bool
+	IncludeUnmatched bool
 
 	// Execution settings
 	Threads int // number of worker threads (0 or negative defaults to runtime.NumCPU())
@@ -134,6 +136,10 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 	errorChan := forwardErrors(ctx, rawErrorChan)
 	discoveredChan := make(chan string, threads*4)
 	walkDone := make(chan struct{})
+	var window chan struct{}
+	if sorted {
+		window = make(chan struct{}, threads*2)
+	}
 
 	// Start workers to search files.
 	var wg sync.WaitGroup
@@ -143,6 +149,7 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 			defer wg.Done()
 			s := searcher.NewSearcher(m, opts.BeforeContext, opts.AfterContext, opts.MaxCount, opts.InvertMatch)
 			s.SetContext(ctx)
+			s.SetCountOnly(opts.CountOnly)
 			if opts.HasReplace {
 				s.SetReplace(opts.Replace)
 			}
@@ -190,7 +197,7 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 			// Archive searches can return both successful entries and an error
 			// for a corrupt or unsupported entry. Preserve those partial results.
 			for _, result := range item.results {
-				if result == nil || len(result.Matches) == 0 {
+				if result == nil || (!opts.IncludeUnmatched && result.Stats.Matches == 0) {
 					continue
 				}
 				select {
@@ -212,6 +219,7 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 				}
 				delete(pending, next)
 				emit(ready)
+				<-window
 				next++
 			}
 		}
@@ -220,6 +228,7 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 
 	// Start walking paths in a separate goroutine
 	go func() {
+		defer close(walkDone)
 		defer close(discoveredChan)
 
 		for _, path := range paths {
@@ -280,7 +289,6 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 
 	go func() {
 		defer close(filesChan)
-		defer close(walkDone)
 		if !sorted {
 			seq := 0
 			for path := range discoveredChan {
@@ -300,6 +308,11 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 		}
 		sortFiles(list, opts.SortBy, opts.SortReverse)
 		for seq, path := range list {
+			select {
+			case <-ctx.Done():
+				return
+			case window <- struct{}{}:
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -480,19 +493,16 @@ func walkDir(
 		}
 
 		// 1. Check ignore files (.gitignore, .ignore, .rgignore) & hidden rules
-		if stack.IsIgnored(path, isDir) {
-			continue
-		}
-
-		// 2. Check -g/--glob option filters if active
+		explicitInclude := false
 		if globSet != nil {
-			shouldSkip := globSet.MatchGlobFilter(path)
-			if isDir {
-				shouldSkip = globSet.MatchGlobFilterDir(path + "/")
-			}
-			if shouldSkip {
+			matched, include := globSet.FilterDecision(path, isDir)
+			if !include {
 				continue
 			}
+			explicitInclude = matched
+		}
+		if !explicitInclude && stack.IsIgnored(path, isDir) {
+			continue
 		}
 
 		if isDir {

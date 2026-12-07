@@ -83,7 +83,7 @@ rg -o -r "Mycroft" "Sherlock"              # Replaces and shows only matching po
 
 #### `-g, --glob GLOB`
 
-Include or exclude files and directories matching the given glob pattern. Can be specified multiple times.
+Include or exclude files and directories matching the given glob pattern. The last matching glob wins. An explicit inclusion overrides ignore rules on the matched entry.
 
 Glob patterns follow `.gitignore` syntax:
 - `*` matches anything except `/`
@@ -230,7 +230,7 @@ rg -C 5 "TODO"  # Show 5 lines of context around each "TODO"
 
 #### `-m, --max-count NUM`
 
-Limit the number of matching lines per file. After NUM matches, the file is skipped.
+Limit the number of matching lines per file. An explicit zero skips the search and exits with status 1.
 
 ```bash
 rg -m 1 "error"  # Show only the first match per file
@@ -313,7 +313,7 @@ Colors used:
 
 #### `--json`
 
-Output results as newline-delimited JSON (NDJSON). Each line is a complete JSON object.
+Output results as newline-delimited JSON (NDJSON). File and stdin searches end with a summary that counts all searched inputs, including those without matches.
 
 Output format:
 

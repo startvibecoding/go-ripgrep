@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -47,6 +48,44 @@ func TestIntegrationCLI(t *testing.T) {
 	}
 
 	// Test Case 1: Simple match (case-sensitive)
+	for _, tc := range []struct {
+		args        []string
+		stdin, want string
+		status      int
+	}{
+		{[]string{"-q", "hit", "-"}, "hit\n", "", 0},
+		{[]string{"-m0", "Hello", file1}, "", "", 1},
+		{[]string{"-c", "Hello", file1}, "", "1\n", 0},
+		{[]string{"-I", "-g", "!*.tmp", "-g", "*.tmp", "password", tmpDir}, "", "password=123456\n", 0},
+	} {
+		cmd := exec.Command(binaryPath, tc.args...)
+		cmd.Stdin = strings.NewReader(tc.stdin)
+		out, err := cmd.CombinedOutput()
+		if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.status || string(out) != tc.want {
+			t.Errorf("%v: %q (%v)", tc.args, out, err)
+		}
+	}
+	for _, paths := range [][]string{{"-"}, {file1, file2}} {
+		cmd := exec.Command(binaryPath, append([]string{"--json", "awesome"}, paths...)...)
+		cmd.Stdin = strings.NewReader("awesome\n")
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := bytes.Split(bytes.TrimSpace(out), []byte("\n"))
+		var summary struct {
+			Type string
+			Data struct {
+				Stats struct {
+					Searches int
+					Matched  int `json:"searches_with_match"`
+				}
+			}
+		}
+		if err := json.Unmarshal(lines[len(lines)-1], &summary); err != nil || summary.Type != "summary" || summary.Data.Stats.Searches != len(paths) || summary.Data.Stats.Matched != 1 {
+			t.Errorf("invalid summary: %s", lines[len(lines)-1])
+		}
+	}
 	{
 		cmd := exec.Command(binaryPath, "Welcome", tmpDir)
 		var out bytes.Buffer

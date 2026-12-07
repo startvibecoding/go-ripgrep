@@ -175,7 +175,7 @@ func TestSearcherMaxLineLength(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	longLine := append([]byte("hello"), bytes.Repeat([]byte("a"), maxLineLength+1)...)
+	longLine := append(bytes.Repeat([]byte("a"), 10<<20), "hello"...)
 	content := append(longLine, '\n')
 	content = append(content, []byte("hello world\n")...)
 
@@ -191,8 +191,8 @@ func TestSearcherMaxLineLength(t *testing.T) {
 	if len(res.Matches) != 2 {
 		t.Fatalf("expected 2 match items, got %d", len(res.Matches))
 	}
-	if len(res.Matches[0].Line) != maxLineLength {
-		t.Errorf("expected first long line to be truncated to %d bytes, got %d", maxLineLength, len(res.Matches[0].Line))
+	if len(res.Matches[0].Line) != len(longLine) {
+		t.Errorf("incomplete long line: %d bytes", len(res.Matches[0].Line))
 	}
 }
 

@@ -200,68 +200,27 @@ func (gs *GlobSet) MatchPath(path string) (matched bool, isIgnored bool) {
 }
 
 // MatchGlobFilter checks if a path should be ignored according to ripgrep's -g/--glob rules.
-// 1. If there are negated globs (starting with '!') and the path matches one, it is ignored (returns true).
-// 2. If there are positive globs:
-//   - If the path matches a positive glob, it is NOT ignored (returns false).
-//   - If it does not match any positive glob, it IS ignored (returns true).
-//
-// 3. Otherwise, it is NOT ignored (returns false).
 func (gs *GlobSet) MatchGlobFilter(path string) bool {
-	if len(gs.globs) == 0 {
-		return false
-	}
-
-	path = filepath.ToSlash(path)
-
-	// Check if there are any positive globs in the set
-	hasPositive := false
-	for _, g := range gs.globs {
-		if !g.IsNegated {
-			hasPositive = true
-			break
-		}
-	}
-
-	// 1. If path matches a negated glob, it is ignored/excluded
-	for _, g := range gs.globs {
-		if g.IsNegated {
-			if g.Match(path) {
-				return true
-			}
-		}
-	}
-
-	// 2. If there are positive globs, path must match at least one to be included
-	if hasPositive {
-		matchedPositive := false
-		for _, g := range gs.globs {
-			if !g.IsNegated {
-				if g.Match(path) {
-					matchedPositive = true
-					break
-				}
-			}
-		}
-		if !matchedPositive {
-			return true // ignored because it didn't match any positive glob
-		}
-	}
-
-	return false
+	_, include := gs.FilterDecision(path, false)
+	return !include
 }
 
 // MatchGlobFilterDir checks whether a directory should be excluded during traversal.
 // Positive globs do not exclude directories by themselves because descendants may still match.
 func (gs *GlobSet) MatchGlobFilterDir(path string) bool {
-	if len(gs.globs) == 0 {
-		return false
-	}
+	_, include := gs.FilterDecision(path, true)
+	return !include
+}
 
-	path = filepath.ToSlash(path)
-	for _, g := range gs.globs {
-		if g.IsNegated && g.Match(path) {
-			return true
+func (gs *GlobSet) FilterDecision(path string, dir bool) (matched, include bool) {
+	path = strings.TrimSuffix(filepath.ToSlash(path), "/")
+	hasPositive := false
+	for i := len(gs.globs) - 1; i >= 0; i-- {
+		g := gs.globs[i]
+		if g.Match(path) || (dir && g.Match(path+"/")) {
+			return true, !g.IsNegated
 		}
+		hasPositive = hasPositive || !g.IsNegated
 	}
-	return false
+	return false, dir || !hasPositive
 }

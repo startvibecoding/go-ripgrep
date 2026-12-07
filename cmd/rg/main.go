@@ -41,6 +41,7 @@ type CliArgs struct {
 	BeforeContext int
 	AfterContext  int
 	MaxCount      int
+	MaxCountSet   bool
 	Threads       int
 
 	JSON         bool
@@ -156,6 +157,9 @@ func main() {
 	}
 
 	// Determine if we should search stdin
+	if cli.MaxCountSet && cli.MaxCount == 0 {
+		os.Exit(1)
+	}
 	searchStdin := false
 	if len(cli.Paths) == 0 {
 		// If no paths specified and stdin is a pipe, search stdin
@@ -192,6 +196,7 @@ func main() {
 	}
 
 	if searchStdin {
+		started := time.Now()
 		m, err := matcher.BuildMatcher(cli.Pattern, cli.FixedStrings, cli.CaseInsensitive, cli.WordRegexp)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error compiling pattern: %v\n", err)
@@ -202,6 +207,7 @@ func main() {
 			beforeContext, afterContext, maxCount = 0, 0, 1
 		}
 		s := searcher.NewSearcher(m, beforeContext, afterContext, maxCount, cli.InvertMatch)
+		s.SetCountOnly(cli.Quiet || cli.Count)
 		if cli.HasReplace {
 			s.SetReplace(cli.Replace)
 		}
@@ -222,7 +228,18 @@ func main() {
 			Count:         cli.Count,
 		}
 		p := printer.NewPrinter(os.Stdout, pConfig)
-		if err := p.PrintFileResult(*res); err != nil {
+		matched := 0
+		if res.Stats.Matches > 0 {
+			matched = 1
+		}
+		res.Elapsed = time.Since(started)
+		if !cli.Quiet && matched != 0 {
+			err = p.PrintFileResult(*res)
+		}
+		if !cli.Quiet && err == nil {
+			err = p.PrintSearchSummary(1, matched, res.Stats.Matches, res.Stats.MatchOccurrences, res.Stats.BytesSearched, res.Elapsed)
+		}
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "error writing output: %v\n", err)
 			os.Exit(2)
 		}
@@ -256,12 +273,20 @@ func main() {
 		SortBy:         cli.SortBy,
 		SortReverse:    cli.SortReverse,
 
-		BeforeContext: cli.BeforeContext,
-		AfterContext:  cli.AfterContext,
-		MaxCount:      cli.MaxCount,
-		Threads:       cli.Threads,
+		BeforeContext:    cli.BeforeContext,
+		AfterContext:     cli.AfterContext,
+		MaxCount:         cli.MaxCount,
+		CountOnly:        cli.Count || cli.Quiet,
+		IncludeUnmatched: cli.JSON && !cli.Count && !cli.Quiet,
+		Threads:          cli.Threads,
 	}
 
+	if opts.CountOnly {
+		opts.BeforeContext, opts.AfterContext = 0, 0
+	}
+	if cli.Quiet {
+		opts.MaxCount = 1
+	}
 	startTime := time.Now()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -329,6 +354,7 @@ func main() {
 	p := printer.NewPrinter(outputWriter, pConfig)
 
 	totalFiles := 0
+	matchedFiles := 0
 	totalMatches := 0
 	totalOccurrences := 0
 	totalBytes := int64(0)
@@ -339,6 +365,10 @@ func main() {
 		totalMatches += res.Stats.Matches
 		totalOccurrences += res.Stats.MatchOccurrences
 		totalBytes += res.Stats.BytesSearched
+		if res.Stats.Matches == 0 {
+			continue
+		}
+		matchedFiles++
 		if cli.Quiet && res.Stats.Matches > 0 {
 			quietMatched = true
 			cancel()
@@ -354,7 +384,7 @@ func main() {
 
 	runtimeErrors := <-errorDone
 	elapsed := time.Since(startTime)
-	if err := p.PrintSummaryStats(totalFiles, totalMatches, totalOccurrences, totalBytes, elapsed); err != nil {
+	if err := p.PrintSearchSummary(totalFiles, matchedFiles, totalMatches, totalOccurrences, totalBytes, elapsed); err != nil {
 		fmt.Fprintf(os.Stderr, "error writing output: %v\n", err)
 		os.Exit(2)
 	}
@@ -424,7 +454,7 @@ func parseArgs(args []string) (*CliArgs, error) {
 		{long: "after-context", short: 'A', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.AfterContext = v })},
 		{long: "before-context", short: 'B', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.BeforeContext = v })},
 		{long: "context", short: 'C', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.BeforeContext = v; c.AfterContext = v })},
-		{long: "max-count", short: 'm', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.MaxCount = v })},
+		{long: "max-count", short: 'm', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.MaxCount = v; c.MaxCountSet = true })},
 		{long: "threads", short: 'j', needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.Threads = v })},
 		{long: "max-depth", needsValue: true, apply: intFlag(func(c *CliArgs, v int) { c.MaxDepth = v; c.MaxDepthSet = true })},
 	}

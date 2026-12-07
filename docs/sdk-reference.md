@@ -57,6 +57,8 @@ type Options struct {
     BeforeContext int        // Lines to show before each match
     AfterContext  int        // Lines to show after each match
     MaxCount      int        // Maximum matching lines per file (0 = unlimited)
+    CountOnly     bool       // Count matching lines without collecting matches, context, or occurrence counts
+    IncludeUnmatched bool    // Also return results for inputs with zero matching lines
 
     // Execution settings
     Threads int              // Number of worker threads (0 = NumCPU)
@@ -126,6 +128,8 @@ func SearchWithErrors(ctx context.Context, paths []string, opts Options) (<-chan
 ```
 
 Recursively searches the given paths for the pattern specified in `Options`. Returns a channel that streams `FileResult` values for files with matches. Results have no deterministic order unless `SortBy` is set. Sorting buffers discovered paths and may buffer completed results while earlier files finish.
+
+Set `CountOnly` to read the number of matching lines from `result.Stats.Matches` without retaining line text or submatches. Set `IncludeUnmatched` to receive statistics for files with zero matches as well. For an existence check, use `CountOnly: true` and `MaxCount: 1` and cancel the context on the first matching result. `MaxCount` applies per file. Its SDK default of zero means unlimited.
 
 **Parameters:**
 - `ctx` — Context for cancellation. Cancel the context to stop the search early.

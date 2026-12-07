@@ -17,12 +17,6 @@ import (
 	"strings"
 )
 
-const (
-	// maxLineLength is the maximum line length (in bytes) that will be read.
-	// Lines longer than this are silently truncated to avoid unbounded memory growth.
-	maxLineLength = 10 * 1024 * 1024 // 10 MB
-)
-
 // Searcher performs line-by-line searching of a single file/reader.
 type Searcher struct {
 	m             matcher.Matcher
@@ -30,6 +24,7 @@ type Searcher struct {
 	afterContext  int
 	maxCount      int
 	invertMatch   bool
+	countOnly     bool
 
 	replace    string
 	hasReplace bool
@@ -71,6 +66,8 @@ func (s *Searcher) SetSearchZip(active bool) {
 func (s *Searcher) SetContext(ctx context.Context) {
 	s.ctx = ctx
 }
+
+func (s *Searcher) SetCountOnly(enabled bool) { s.countOnly = enabled }
 
 type countingReader struct {
 	r io.Reader
@@ -118,7 +115,7 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 	var matchOccurrences int
 
 	// Context tracking
-	beforeBuf := make([]bufferedLine, 0, s.beforeContext)
+	var beforeBuf []bufferedLine
 	afterCount := 0
 	lastPrintedLineNum := 0
 	stopAfterContext := false
@@ -138,31 +135,6 @@ func (s *Searcher) SearchReader(r io.Reader, path string) (*printer.FileResult, 
 		chunk, err := br.ReadSlice('\n')
 		lineBytesRead += len(chunk)
 		if len(chunk) > 0 {
-			if len(lineBuf)+len(chunk) > maxLineLength {
-				remaining := maxLineLength - len(lineBuf)
-				if remaining > 0 {
-					lineBuf = append(lineBuf, chunk[:remaining]...)
-				}
-				for err == bufio.ErrBufferFull {
-					discarded, readErr := br.ReadSlice('\n')
-					lineBytesRead += len(discarded)
-					err = readErr
-				}
-				lineCount++
-				s.processLine(path, lineBuf, lineCount, lineOffset, &matches, &matchCount, &matchOccurrences, &beforeBuf, &afterCount, &lastPrintedLineNum, stopAfterContext)
-				lineOffset += lineBytesRead
-				lineBytesRead = 0
-				lineBuf = lineBuf[:0]
-				if err == io.EOF {
-					break
-				}
-				if err == nil {
-					if !stopAfterContext && s.maxCount > 0 && matchCount >= s.maxCount {
-						stopAfterContext = true
-					}
-					continue
-				}
-			}
 			lineBuf = append(lineBuf, chunk...)
 			if err == bufio.ErrBufferFull {
 				// Line too long for ReadSlice buffer, read more in next iterations
@@ -319,7 +291,6 @@ func (s *Searcher) processLine(
 	if lineEnding != "" {
 		trimmedLineBytes = lineBytes[:len(lineBytes)-len(lineEnding)]
 	}
-	lineStr := string(trimmedLineBytes)
 
 	isReportedMatch := false
 	if !forceContext {
@@ -330,6 +301,16 @@ func (s *Searcher) processLine(
 		}
 	}
 
+	if s.countOnly {
+		if isReportedMatch {
+			*matchCount++
+		}
+		return
+	}
+	if !isReportedMatch && *afterCount == 0 && s.beforeContext == 0 {
+		return
+	}
+	lineStr := string(trimmedLineBytes)
 	if isReportedMatch {
 		*matchCount++
 

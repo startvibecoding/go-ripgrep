@@ -3,6 +3,7 @@ package matcher
 import (
 	"bytes"
 	"regexp"
+	"unicode/utf8"
 )
 
 // Matcher represents a text search matcher.
@@ -17,7 +18,8 @@ type Matcher interface {
 
 // RegexMatcher matches lines using a regular expression.
 type RegexMatcher struct {
-	re *regexp.Regexp
+	re                  *regexp.Regexp
+	wordStart, wordNext *regexp.Regexp
 }
 
 func NewRegexMatcher(re *regexp.Regexp) *RegexMatcher {
@@ -25,11 +27,14 @@ func NewRegexMatcher(re *regexp.Regexp) *RegexMatcher {
 }
 
 func (m *RegexMatcher) Match(line []byte) bool {
+	if m.wordStart != nil {
+		return m.wordStart.Match(line)
+	}
 	return m.re.Match(line)
 }
 
 func (m *RegexMatcher) FindSpans(line []byte) [][2]int {
-	matches := m.re.FindAllSubmatchIndex(line, -1)
+	matches := m.indices(line)
 	if len(matches) == 0 {
 		return nil
 	}
@@ -41,7 +46,7 @@ func (m *RegexMatcher) FindSpans(line []byte) [][2]int {
 }
 
 func (m *RegexMatcher) Replace(line []byte, replacement []byte) ([]byte, [][2]int) {
-	indices := m.re.FindAllSubmatchIndex(line, -1)
+	indices := m.indices(line)
 	if len(indices) == 0 {
 		return line, nil
 	}
@@ -65,6 +70,42 @@ func (m *RegexMatcher) Replace(line []byte, replacement []byte) ([]byte, [][2]in
 	}
 	result = append(result, line[lastIdx:]...)
 	return result, newSpans
+}
+
+func (m *RegexMatcher) indices(line []byte) [][]int {
+	if m.wordStart == nil {
+		return m.re.FindAllSubmatchIndex(line, -1)
+	}
+	var matches [][]int
+	pattern, offset, prevEnd := m.wordStart, 0, -1
+	for offset <= len(line) {
+		groups := pattern.FindSubmatchIndex(line[offset:])
+		if groups == nil {
+			break
+		}
+		groups = groups[2:]
+		for index := range groups {
+			if groups[index] >= 0 {
+				groups[index] += offset
+			}
+		}
+		start, end := groups[0], groups[1]
+		if start != end || end != prevEnd {
+			matches = append(matches, groups)
+		}
+		prevEnd = end
+		if start == end {
+			if end == len(line) {
+				break
+			}
+			offset = end
+		} else {
+			_, width := utf8.DecodeLastRune(line[:end])
+			offset = end - width
+		}
+		pattern = m.wordNext
+	}
+	return matches
 }
 
 // FixedMatcher matches lines using sub-string search.
@@ -279,11 +320,6 @@ func BuildMatcher(pattern string, isFixed, caseInsensitive, wordRegexp bool) (Ma
 	if isFixed {
 		pat = regexp.QuoteMeta(pat)
 	}
-	if wordRegexp {
-		// Group the pattern before adding boundaries so alternations such as
-		// "cat|dog" become \b(?:cat|dog)\b rather than \bcat|dog\b.
-		pat = `\b(?:` + pat + `)\b`
-	}
 	if caseInsensitive {
 		pat = `(?i)` + pat
 	}
@@ -292,5 +328,18 @@ func BuildMatcher(pattern string, isFixed, caseInsensitive, wordRegexp bool) (Ma
 	if err != nil {
 		return nil, err
 	}
-	return NewRegexMatcher(re), nil
+	m := NewRegexMatcher(re)
+	if wordRegexp {
+		const outside = `[^\pL\pM\p{Nd}\p{Pc}\p{Nl}\x{200C}\x{200D}]`
+		body := `(` + pat + `)(?:$|` + outside + `)`
+		m.wordStart, err = regexp.Compile(`(?:^|` + outside + `)` + body)
+		if err != nil {
+			return nil, err
+		}
+		m.wordNext, err = regexp.Compile(outside + body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
 }

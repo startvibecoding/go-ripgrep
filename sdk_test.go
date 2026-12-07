@@ -108,18 +108,69 @@ func BenchmarkSearch(b *testing.B) {
 		_ = os.WriteFile(filePath, []byte(content), 0644)
 	}
 
-	opts := Options{
-		Pattern: "golang",
+	for _, mode := range []string{"Full", "CountOnly"} {
+		b.Run(mode, func(b *testing.B) {
+			opts := Options{Pattern: "golang", CountOnly: mode == "CountOnly"}
+			for b.Loop() {
+				results, err := Search(context.Background(), []string{tmpDir}, opts)
+				if err != nil {
+					b.Fatal(err)
+				}
+				var lines int
+				for res := range results {
+					lines += res.Stats.Matches
+				}
+				if lines != 5000 {
+					b.Fatalf("got %d matching lines", lines)
+				}
+			}
+		})
 	}
+}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		resultsChan, err := Search(context.Background(), []string{tmpDir}, opts)
-		if err != nil {
-			b.Fatalf("failed: %v", err)
+func TestSDKResultModes(t *testing.T) {
+	dir := t.TempDir()
+	paths := []string{filepath.Join(dir, "hits"), filepath.Join(dir, "miss")}
+	for index, text := range []string{"hit hit\nhit\n", "miss\n"} {
+		if err := os.WriteFile(paths[index], []byte(text), 0600); err != nil {
+			t.Fatal(err)
 		}
-		for range resultsChan {
-		}
+	}
+	for _, tc := range []struct {
+		name                                         string
+		countOnly, includeUnmatched                  bool
+		maxCount, files, lines, details, occurrences int
+	}{
+		{"default", false, false, 0, 1, 2, 2, 3},
+		{"count", true, false, 0, 1, 2, 0, 0},
+		{"all", false, true, 0, 2, 2, 2, 3},
+		{"firstPerFile", true, true, 1, 2, 1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			results, errs, err := SearchWithErrors(context.Background(), paths, Options{Pattern: "hit", CountOnly: tc.countOnly, IncludeUnmatched: tc.includeUnmatched, MaxCount: tc.maxCount, SortBy: "path"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := 0
+			for res := range results {
+				if files >= tc.files || res.Path != paths[files] {
+					t.Fatalf("unexpected file %q", res.Path)
+				}
+				if files == 0 && (res.Stats.Matches != tc.lines || len(res.Matches) != tc.details || res.Stats.MatchOccurrences != tc.occurrences) {
+					t.Fatalf("unexpected matched result %+v", res)
+				}
+				if files == 1 && (res.Stats.Matches != 0 || res.Stats.BytesSearched != 5) {
+					t.Fatalf("unexpected unmatched result %+v", res)
+				}
+				files++
+			}
+			for err := range errs {
+				t.Error(err)
+			}
+			if files != tc.files {
+				t.Fatalf("got %d files, want %d", files, tc.files)
+			}
+		})
 	}
 }
 
@@ -688,6 +739,47 @@ func TestSearchWithErrorsCancellationReleasesErrorForwarder(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("error channel did not close after cancellation")
+	}
+}
+
+func TestCancelDuringDiscoveryAndSortedDelivery(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "input")
+	if err := os.WriteFile(file, []byte("hit\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for range 128 {
+		paths = append(paths, file, filepath.Join(dir, "missing"))
+	}
+	for _, order := range []string{"none", "path"} {
+		t.Run(order, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			results, failures, err := SearchWithErrors(ctx, paths, Options{Pattern: "hit", Threads: 2, SortBy: order})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := <-results; !ok {
+				t.Fatal("expected a result before cancellation")
+			}
+			cancel()
+			timeout := time.After(3 * time.Second)
+			for results != nil || failures != nil {
+				select {
+				case _, ok := <-results:
+					if !ok {
+						results = nil
+					}
+				case _, ok := <-failures:
+					if !ok {
+						failures = nil
+					}
+				case <-timeout:
+					t.Fatal("search did not finish after cancellation")
+				}
+			}
+		})
 	}
 }
 

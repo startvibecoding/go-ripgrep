@@ -148,3 +148,14 @@ func TestWordRegexpGroupsAlternation(t *testing.T) {
 		t.Fatal("expected whole-word matches")
 	}
 }
+
+func TestWordCapturesAndUnicode(t *testing.T) {
+	m, err := BuildMatcher(`(中文|@|cat|cats)`, false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, spans := m.Replace([]byte("中文 中文字 @ cats cat"), []byte("[$1]"))
+	if string(got) != "[中文] 中文字 [@] [cats] [cat]" || len(spans) != 4 {
+		t.Fatalf("%s %v", got, spans)
+	}
+}

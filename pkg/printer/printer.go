@@ -76,7 +76,7 @@ func (p *Printer) PrintFileResult(res FileResult) error {
 		return p.printJSON(res)
 	}
 
-	if len(res.Matches) == 0 {
+	if len(res.Matches) == 0 && (!p.cfg.Count || res.Stats.Matches == 0) {
 		return nil
 	}
 
@@ -396,6 +396,10 @@ func (p *Printer) PrintSummary(totalFiles, totalMatches, totalLines int, elapsed
 // PrintSummaryStats prints a summary with separate matched-line and match
 // occurrence counts, as required by ripgrep's JSON schema.
 func (p *Printer) PrintSummaryStats(totalFiles, matchedLines, matchOccurrences int, bytesSearched int64, elapsed time.Duration) error {
+	return p.PrintSearchSummary(totalFiles, totalFiles, matchedLines, matchOccurrences, bytesSearched, elapsed)
+}
+
+func (p *Printer) PrintSearchSummary(totalFiles, matchedFiles, matchedLines, matchOccurrences int, bytesSearched int64, elapsed time.Duration) error {
 	if !p.cfg.JSON {
 		return nil
 	}
@@ -410,7 +414,7 @@ func (p *Printer) PrintSummaryStats(totalFiles, matchedLines, matchOccurrences i
 			Stats: jsonEndStats{
 				Elapsed:           makeJSONElapsed(elapsed),
 				Searches:          totalFiles,
-				SearchesWithMatch: totalFiles,
+				SearchesWithMatch: matchedFiles,
 				BytesSearched:     bytesSearched,
 				BytesPrinted:      0,
 				MatchedLines:      matchedLines,
