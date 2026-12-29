@@ -330,7 +330,10 @@ func BuildMatcher(pattern string, isFixed, caseInsensitive, wordRegexp bool) (Ma
 	}
 	m := NewRegexMatcher(re)
 	if wordRegexp {
-		const outside = `[^\pL\pM\p{Nd}\p{Pc}\p{Nl}\x{200C}\x{200D}]`
+		// Go regexp lacks Other_Alphabetic. These enclosed letters are the
+		// alphabetic characters outside the letter, mark and Nl classes.
+		const enclosedLetters = `\x{24B6}-\x{24E9}\x{1F130}-\x{1F149}\x{1F150}-\x{1F169}\x{1F170}-\x{1F189}`
+		const outside = `[^\pL\pM\p{Nd}\p{Pc}\p{Nl}\x{200C}\x{200D}` + enclosedLetters + "]"
 		body := `(` + pat + `)(?:$|` + outside + `)`
 		m.wordStart, err = regexp.Compile(`(?:^|` + outside + `)` + body)
 		if err != nil {

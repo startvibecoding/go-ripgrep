@@ -217,7 +217,13 @@ func (gs *GlobSet) FilterDecision(path string, dir bool) (matched, include bool)
 	hasPositive := false
 	for i := len(gs.globs) - 1; i >= 0; i-- {
 		g := gs.globs[i]
-		if g.Match(path) || (dir && g.Match(path+"/")) {
+		// Only directory-only globs need a slash. Otherwise sub/* would
+		// match sub itself via an empty wildcard and prune its children.
+		candidate := path
+		if dir && strings.HasSuffix(g.Original, "/") {
+			candidate += "/"
+		}
+		if g.Match(candidate) {
 			return true, !g.IsNegated
 		}
 		hasPositive = hasPositive || !g.IsNegated

@@ -45,6 +45,18 @@ func TestGlobSetMatch(t *testing.T) {
 	}
 }
 
+func TestGlobFilterDescendantExclusion(t *testing.T) {
+	for _, exclude := range []string{"!sub/*", "!sub/**"} {
+		gs, err := NewGlobSet([]string{exclude, "sub/keep.txt"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gs.MatchGlobFilterDir("sub/") || gs.MatchGlobFilter("sub/keep.txt") || !gs.MatchGlobFilter("sub/skip.txt") {
+			t.Errorf("%s should allow traversal and include only keep.txt", exclude)
+		}
+	}
+}
+
 func TestMatchGlobFilterDirTrailingSlash(t *testing.T) {
 	gs, err := NewGlobSet([]string{"!vendor/"})
 	if err != nil {

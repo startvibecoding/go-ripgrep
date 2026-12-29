@@ -47,12 +47,32 @@ func TestIntegrationCLI(t *testing.T) {
 		t.Fatalf("failed to write .gitignore: %v", err)
 	}
 
+	t.Run("glob descendant reinclusion", func(t *testing.T) {
+		root := t.TempDir()
+		if err := os.Mkdir(filepath.Join(root, "sub"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"keep.txt", "skip.txt"} {
+			if err := os.WriteFile(filepath.Join(root, "sub", name), []byte(name+"\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, exclude := range []string{"!sub/*", "!sub/**"} {
+			cmd := exec.Command(binaryPath, "-I", "-g", exclude, "-g", "sub/keep.txt", "txt", ".")
+			cmd.Dir = root
+			if out, err := cmd.CombinedOutput(); err != nil || string(out) != "keep.txt\n" {
+				t.Errorf("%s: %q (%v)", exclude, out, err)
+			}
+		}
+	})
+
 	// Test Case 1: Simple match (case-sensitive)
 	for _, tc := range []struct {
 		args        []string
 		stdin, want string
 		status      int
 	}{
+		{[]string{"-w", "foo", "-"}, "ⓐfoo\nfoo🅰\nfoo\n", "foo\n", 0},
 		{[]string{"-q", "hit", "-"}, "hit\n", "", 0},
 		{[]string{"-m0", "Hello", file1}, "", "", 1},
 		{[]string{"-c", "Hello", file1}, "", "1\n", 0},

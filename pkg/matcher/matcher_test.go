@@ -149,6 +149,22 @@ func TestWordRegexpGroupsAlternation(t *testing.T) {
 	}
 }
 
+func TestWordAlphabeticSymbols(t *testing.T) {
+	m, err := BuildMatcher("foo", false, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"ⓐfoo", "foo🄰", "🅐foo", "foo🅰"} {
+		if m.Match([]byte(line)) {
+			t.Errorf("unexpected whole word in %q", line)
+		}
+	}
+	got, spans := m.Replace([]byte("ⓐfoo foo🅰 ★foo★"), []byte("X"))
+	if string(got) != "ⓐfoo foo🅰 ★X★" || len(spans) != 1 {
+		t.Errorf("%s %v", got, spans)
+	}
+}
+
 func TestWordCapturesAndUnicode(t *testing.T) {
 	m, err := BuildMatcher(`(中文|@|cat|cats)`, false, false, true)
 	if err != nil {
